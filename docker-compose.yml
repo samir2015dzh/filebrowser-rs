@@ -1,0 +1,16 @@
+services:
+  filebrowser:
+    build: .
+    container_name: filebrowser-rs
+    restart: unless-stopped
+    # 改成拥有这些文件的用户；该用户要能写 ./data。
+    user: "1000:1000"
+    ports:
+      - "8080:8080"
+    volumes:
+      # rslave：容器启动后才挂载的硬盘也能看到。
+      - /mnt:/srv:rslave
+      - ./data:/data
+    environment:
+      FB_ADMIN_PASSWORD: ""   # 留空则随机生成，用 docker logs filebrowser-rs 查看
+    mem_limit: 256m

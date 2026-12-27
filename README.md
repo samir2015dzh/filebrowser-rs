@@ -1,1 +1,54 @@
 # filebrowser-rs
+
+给大媒体库用的网页文件管理器，尽量不占内存。Rust 单文件程序，前端内嵌，没有构建步骤。
+
+功能：浏览、上传（含文件夹、拖放）、下载（断点续传、多选打包 zip）、复制、移动、重命名、删除、
+按文件名搜索、分享链接（密码、有效期、允许上传）、多账号登录。
+
+不做：缩略图、在线播放、转码、WebDAV、按用户限制目录、文件夹总大小。
+
+## 运行
+
+```bash
+mkdir -p data && sudo chown 1000:1000 data
+docker compose up -d --build
+docker logs filebrowser-rs     # 首次启动会打印随机生成的管理员密码
+```
+
+打开 `http://服务器:8080`。公网访问请放在 HTTPS 反向代理后面，并转发 `X-Forwarded-Proto`；
+nginx 还要设置 `client_max_body_size 0` 和 `proxy_request_buffering off`，否则大文件传不上去。
+
+| 环境变量 | 默认值 | 说明 |
+|---|---|---|
+| `FB_ROOT` | `/srv` | 要管理的目录 |
+| `FB_DATA` | `/data` | 账号、分享和索引 |
+| `FB_LISTEN` | `0.0.0.0:8080` | 监听地址 |
+| `FB_ADMIN_USER` / `FB_ADMIN_PASSWORD` | `admin` / 随机 | 只在首次启动时使用 |
+| `FB_SCAN_MINUTES` | `60` | 定时检查目录变化的间隔，`0` 为关闭 |
+| `FB_EXCLUDE` | `@eaDir,#recycle,…` | 不索引的名称，逗号分隔 |
+
+忘记密码：`docker exec filebrowser-rs /filebrowser-rs passwd admin`。
+
+## 为什么省内存
+
+容器的内存占用大多不是进程本身，而是内核替它缓存的东西。这里从三处避免：
+
+- **索引只读目录**（`src/index.rs`）。不对文件做 stat，不打开文件，内核就不会为每个文件建立 inode 和
+  dentry 缓存。再次扫描只看目录的修改时间，没变就跳过。
+- **传输不留页缓存**（`src/cache.rs`）。下载、上传、复制、打包时，用过的数据随即让内核丢弃。
+- **索引放在内存里的紧凑结构**，快照存盘；没有常驻的大数据库文件。
+
+## 设计要点
+
+- 所有路径都经 `cap-std` 在根目录内解析，`..` 和符号链接都出不去；分享以被分享的目录为根，再收紧一层。
+- 上传和复制先写到 `.fbrs-part-*`，完成并落盘后才改名，中断不会留下看似完整的文件。
+- 挂载点不能删除、移动或改名，避免误清整块硬盘。
+- 文件一律以附件形式返回，防止上传的 HTML 或 SVG 在本站执行脚本。
+- 分享跟随改名和移动，删除文件时一并删除。（只对在本程序里做的操作有效。）
+
+## 开发
+
+```bash
+cargo test
+cargo build && python3 tests/e2e.py target/debug/filebrowser-rs
+```

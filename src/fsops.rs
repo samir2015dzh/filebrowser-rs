@@ -1,0 +1,518 @@
+//! All access to the served tree. Paths go through `cap_std::fs::Dir`, which resolves them inside
+//! the root (openat2 RESOLVE_BENEATH, with a user-space fallback on old kernels), so neither `..`
+//! nor a symlink can reach outside.
+
+use crate::cache;
+use crate::error::{Result, bad};
+use cap_std::fs::{Dir, DirBuilder, Metadata, MetadataExt, OpenOptions, OpenOptionsExt, PermissionsExt};
+use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags};
+use serde::Serialize;
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io;
+use std::os::fd::OwnedFd;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+/// Name prefix of files still being written. They are hidden from listings and the index.
+pub const PART_PREFIX: &str = ".fbrs-part-";
+
+#[derive(Clone)]
+pub struct Fs {
+    root: Arc<Dir>,
+}
+
+#[derive(Serialize)]
+pub struct Entry {
+    pub name: String,
+    pub dir: bool,
+    pub link: bool,
+    pub size: u64,
+    pub mtime: i64,
+    /// The name is not UTF-8 or the link is broken: shown, but it cannot be opened.
+    pub bad: bool,
+}
+
+/// Progress and cancellation of a long operation.
+pub trait Progress {
+    /// Reports copied bytes. False means stop.
+    fn bytes(&self, n: u64) -> bool;
+}
+
+/// Turns an API path into one relative to the root. The root itself is ".".
+pub fn rel(path: &str) -> Result<PathBuf> {
+    if path.contains('\0') {
+        return bad("路径无效");
+    }
+    let mut out = PathBuf::new();
+    for c in Path::new(path).components() {
+        match c {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(n) => out.push(n),
+            _ => return bad("路径无效"),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
+    }
+    Ok(out)
+}
+
+pub fn is_root(p: &Path) -> bool {
+    p == Path::new(".")
+}
+
+/// "/a/b" form of a relative path.
+pub fn display(p: &Path) -> String {
+    if is_root(p) { "/".into() } else { format!("/{}", p.to_string_lossy()) }
+}
+
+pub fn check_name(name: &str) -> Result<()> {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) || name.len() > 255 {
+        return bad("名称无效");
+    }
+    if name.starts_with(PART_PREFIX) {
+        return bad("该名称前缀由系统保留");
+    }
+    Ok(())
+}
+
+pub fn part_name() -> OsString {
+    format!("{PART_PREFIX}{}", crate::auth::random_token()).into()
+}
+
+/// `Dir` holds an O_PATH descriptor, which cannot be read or changed. This opens a real one.
+pub fn readable(dir: &Dir) -> io::Result<OwnedFd> {
+    Ok(rustix::fs::openat(dir, ".", OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?)
+}
+
+fn id(m: &Metadata) -> (u64, u64) {
+    (m.dev(), m.ino())
+}
+
+fn other(msg: &str) -> io::Error {
+    io::Error::other(msg)
+}
+
+/// "name (n).ext", used when the target exists and the user asked to keep both.
+pub fn numbered(name: &OsStr, n: u32) -> OsString {
+    let p = Path::new(name);
+    let mut out = p.file_stem().unwrap_or(name).to_os_string();
+    out.push(format!(" ({n})"));
+    if let Some(ext) = p.extension() {
+        out.push(".");
+        out.push(ext);
+    }
+    out
+}
+
+/// Renames without replacing an existing target. Some FUSE and network file systems lack
+/// RENAME_NOREPLACE; there it checks first.
+fn rename_new(from: &Dir, a: &OsStr, to: &Dir, b: &OsStr) -> io::Result<()> {
+    match rustix::fs::renameat_with(from, a, to, b, RenameFlags::NOREPLACE) {
+        Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP) => {
+            if to.symlink_metadata(b).is_ok() {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            Ok(rustix::fs::renameat(from, a, to, b)?)
+        }
+        r => Ok(r?),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Conflict {
+    Fail,
+    Rename,
+    Overwrite,
+}
+
+/// Moves a finished item to its final name, honouring the conflict policy. Returns that name.
+pub fn place(from: &Dir, tmp: &OsStr, to: &Dir, name: &OsStr, conflict: Conflict) -> io::Result<OsString> {
+    if conflict == Conflict::Overwrite {
+        if let Ok(old) = to.symlink_metadata(name)
+            && (old.is_dir() || from.symlink_metadata(tmp)?.is_dir())
+        {
+            return Err(other("不能覆盖已有的目录"));
+        }
+        rustix::fs::renameat(from, tmp, to, name)?;
+        return Ok(name.into());
+    }
+    let mut target = name.to_os_string();
+    for n in 1..=999 {
+        match rename_new(from, tmp, to, &target) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && conflict == Conflict::Rename => {
+                target = numbered(name, n);
+            }
+            r => return r.map(|_| target),
+        }
+    }
+    Err(io::ErrorKind::AlreadyExists.into())
+}
+
+impl Fs {
+    pub fn open(root: &Path) -> io::Result<Self> {
+        Ok(Self { root: Arc::new(Dir::open_ambient_dir(root, cap_std::ambient_authority())?) })
+    }
+
+    /// A file system rooted at a subdirectory; nothing above it is reachable.
+    pub fn sub(&self, p: &Path) -> io::Result<Self> {
+        Ok(Self { root: Arc::new(self.dir(p)?) })
+    }
+
+    pub fn dir(&self, p: &Path) -> io::Result<Dir> {
+        self.root.open_dir(p)
+    }
+
+    /// Opens the parent directory of `p` and returns it with the final name.
+    pub fn parent(&self, p: &Path) -> io::Result<(Dir, OsString)> {
+        let name = p.file_name().ok_or_else(|| other("不能对根目录执行此操作"))?;
+        let up = p.parent().filter(|u| !u.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        Ok((self.dir(up)?, name.into()))
+    }
+
+    pub fn metadata(&self, p: &Path) -> io::Result<Metadata> {
+        self.root.metadata(p)
+    }
+
+    pub fn list(&self, p: &Path) -> io::Result<Vec<Entry>> {
+        let dir = self.dir(p)?;
+        let mut out = Vec::new();
+        for e in dir.entries()? {
+            let raw = e?.file_name();
+            let name = raw.to_string_lossy().into_owned();
+            if name.starts_with(PART_PREFIX) {
+                continue;
+            }
+            // An entry can vanish between readdir and stat.
+            let Ok(own) = dir.symlink_metadata(&raw) else { continue };
+            let link = own.is_symlink();
+            let target = if link { dir.metadata(&raw).ok() } else { None };
+            let broken = link && target.is_none();
+            let m = target.unwrap_or(own);
+            out.push(Entry {
+                bad: broken || raw.to_str().is_none() || !(m.is_dir() || m.is_file()),
+                name,
+                dir: m.is_dir(),
+                link,
+                size: if m.is_file() { m.len() } else { 0 },
+                mtime: m.mtime(),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Opens a regular file for reading.
+    pub fn read(&self, p: &Path) -> io::Result<(File, Metadata)> {
+        read_in(&self.root, p.as_os_str())
+    }
+
+    pub fn mkdir(&self, p: &Path) -> io::Result<()> {
+        self.root.create_dir(p)
+    }
+
+    pub fn mkdir_all(&self, p: &Path) -> io::Result<()> {
+        self.root.create_dir_all(p)
+    }
+
+    pub fn rename(&self, p: &Path, name: &str) -> io::Result<()> {
+        let (dir, old) = self.parent(p)?;
+        not_a_mount(&dir, &old)?;
+        rename_new(&dir, &old, &dir, OsStr::new(name))
+    }
+
+    pub fn delete(&self, p: &Path, job: &dyn Progress) -> io::Result<()> {
+        let (dir, name) = self.parent(p)?;
+        not_a_mount(&dir, &name)?;
+        remove_tree(&dir, &name, job)
+    }
+
+    /// Bytes in a tree, for progress. Unreadable parts count as zero.
+    pub fn size(&self, p: &Path) -> u64 {
+        self.parent(p).map(|(d, n)| tree_size(&d, &n)).unwrap_or(0)
+    }
+
+    /// Copies or moves `src` into the directory `dst`. Returns the new path. Data is written under a
+    /// temporary name first, so an interrupted copy never looks complete.
+    pub fn transfer(&self, src: &Path, dst: &Path, mv: bool, conflict: Conflict, job: &dyn Progress) -> io::Result<PathBuf> {
+        let (from, name) = self.parent(src)?;
+        let to = self.dir(dst)?;
+        let meta = from.symlink_metadata(&name)?;
+        if meta.is_dir() && self.inside(&to, id(&meta))? {
+            return Err(other("不能把目录放进它自己里面"));
+        }
+        let same_dir = id(&from.dir_metadata()?) == id(&to.dir_metadata()?);
+        if same_dir && (mv || conflict == Conflict::Overwrite) {
+            return Err(other("源和目标是同一个位置"));
+        }
+        // Fail before copying gigabytes, not after.
+        if let Ok(old) = to.symlink_metadata(&name) {
+            match conflict {
+                Conflict::Fail => return Err(io::ErrorKind::AlreadyExists.into()),
+                Conflict::Overwrite if old.is_dir() || meta.is_dir() => return Err(other("不能覆盖已有的目录")),
+                Conflict::Overwrite if id(&old) == id(&meta) => return Err(other("源和目标是同一个文件")),
+                _ => {}
+            }
+        }
+        if mv {
+            not_a_mount(&from, &name)?;
+            match place(&from, &name, &to, &name, conflict) {
+                Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {}
+                r => return r.map(|n| join(dst, &n)),
+            }
+        }
+        let tmp = part_name();
+        let done = copy_tree(&from, &name, &to, &tmp, job).and_then(|_| place(&to, &tmp, &to, &name, conflict));
+        let placed = match done {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = remove_tree(&to, &tmp, &NoCancel);
+                return Err(e);
+            }
+        };
+        if mv {
+            remove_tree(&from, &name, &NoCancel)
+                .map_err(|e| other(&format!("已复制到目标，但删除源文件失败：{}", crate::error::io_message(&e).1)))?;
+        }
+        Ok(join(dst, &placed))
+    }
+
+    /// Whether `dir` is the directory `id_` or below it, by walking up to the root.
+    fn inside(&self, dir: &Dir, id_: (u64, u64)) -> io::Result<bool> {
+        let root = id(&self.root.dir_metadata()?);
+        let mut cur = dir.try_clone()?;
+        loop {
+            let me = id(&cur.dir_metadata()?);
+            if me == id_ {
+                return Ok(true);
+            }
+            if me == root {
+                return Ok(false);
+            }
+            let up = rustix::fs::openat(&cur, "..", OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?;
+            cur = Dir::from_std_file(File::from(up));
+            if id(&cur.dir_metadata()?) == me {
+                return Ok(false);
+            }
+        }
+    }
+
+    pub fn free_space(&self, p: &Path) -> io::Result<(u64, u64)> {
+        let s = rustix::fs::fstatvfs(&self.dir(p)?)?;
+        Ok((s.f_bavail * s.f_frsize, s.f_blocks * s.f_frsize))
+    }
+}
+
+pub fn join(dir: &Path, name: &OsStr) -> PathBuf {
+    if is_root(dir) { PathBuf::from(name) } else { dir.join(name) }
+}
+
+struct NoCancel;
+impl Progress for NoCancel {
+    fn bytes(&self, _: u64) -> bool {
+        true
+    }
+}
+
+/// Deleting or renaming a mount point would empty a whole disk before failing.
+fn not_a_mount(dir: &Dir, name: &OsStr) -> io::Result<()> {
+    let m = dir.symlink_metadata(name)?;
+    if m.is_dir() && m.dev() != dir.dir_metadata()?.dev() {
+        return Err(other("这是一个挂载点，不能删除、改名或移动"));
+    }
+    Ok(())
+}
+
+pub fn read_in(dir: &Dir, name: &OsStr) -> io::Result<(File, Metadata)> {
+    // O_NONBLOCK: opening a named pipe must not hang.
+    let f = dir.open_with(name, OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK))?;
+    let m = f.metadata()?;
+    if m.is_dir() {
+        return Err(io::ErrorKind::IsADirectory.into());
+    }
+    if !m.is_file() {
+        return Err(other("不是普通文件"));
+    }
+    Ok((f.into_std(), m))
+}
+
+pub fn create_in(dir: &Dir, name: &OsStr) -> io::Result<File> {
+    Ok(dir.open_with(name, OpenOptions::new().write(true).create_new(true))?.into_std())
+}
+
+/// Removes a partial file or directory left behind by an earlier process. Returns false if it may
+/// belong to this one.
+pub fn remove_orphan(dir: &Dir, name: &OsStr, started: i64) -> bool {
+    dir.symlink_metadata(name).is_ok_and(|m| m.ctime() < started) && remove_tree(dir, name, &NoCancel).is_ok()
+}
+
+fn tree_size(dir: &Dir, name: &OsStr) -> u64 {
+    let Ok(m) = dir.symlink_metadata(name) else { return 0 };
+    if m.is_file() {
+        return m.len();
+    }
+    if !m.is_dir() {
+        return 0;
+    }
+    let Ok(d) = dir.open_dir(name) else { return 0 };
+    let Ok(it) = d.entries() else { return 0 };
+    it.flatten().map(|e| tree_size(&d, &e.file_name())).sum()
+}
+
+fn remove_tree(dir: &Dir, name: &OsStr, job: &dyn Progress) -> io::Result<()> {
+    if !job.bytes(0) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    if !dir.symlink_metadata(name)?.is_dir() {
+        return dir.remove_file(name);
+    }
+    let d = dir.open_dir(name)?;
+    if d.dir_metadata()?.dev() != dir.dir_metadata()?.dev() {
+        return Err(other("目录里有挂载点，已停止删除"));
+    }
+    // Collected first: removing while iterating may skip entries.
+    let names = d.entries()?.map(|e| e.map(|e| e.file_name())).collect::<io::Result<Vec<_>>>()?;
+    for n in names {
+        remove_tree(&d, &n, job)?;
+    }
+    dir.remove_dir(name)
+}
+
+fn copy_tree(from: &Dir, name: &OsStr, to: &Dir, new: &OsStr, job: &dyn Progress) -> io::Result<()> {
+    let m = from.symlink_metadata(name)?;
+    let times = rustix::fs::Timestamps {
+        last_access: rustix::fs::Timespec { tv_sec: m.atime(), tv_nsec: m.atime_nsec() as _ },
+        last_modification: rustix::fs::Timespec { tv_sec: m.mtime(), tv_nsec: m.mtime_nsec() as _ },
+    };
+    let mode = Mode::from_raw_mode(m.permissions().mode() & 0o777);
+    if m.is_symlink() {
+        let target = rustix::fs::readlinkat(from, name, Vec::new())?;
+        rustix::fs::symlinkat(&target, to, new)?;
+        let _ = rustix::fs::utimensat(to, new, &times, AtFlags::SYMLINK_NOFOLLOW);
+    } else if m.is_dir() {
+        let src = from.open_dir(name)?;
+        to.create_dir_with(new, &DirBuilder::new())?;
+        let dst = to.open_dir(new)?;
+        for e in src.entries()? {
+            let n = e?.file_name();
+            if !n.to_string_lossy().starts_with(PART_PREFIX) {
+                copy_tree(&src, &n, &dst, &n, job)?;
+            }
+        }
+        // Not every file system stores modes and times (exFAT, SMB); the data is what matters.
+        let dst = readable(&dst)?;
+        let _ = rustix::fs::fchmod(&dst, mode);
+        let _ = rustix::fs::futimens(&dst, &times);
+    } else if m.is_file() {
+        let (src, _) = read_in(from, name)?;
+        let mut dst = create_in(to, new)?;
+        cache::copy(src, &mut dst, |n| job.bytes(n))?;
+        let _ = rustix::fs::fchmod(&dst, mode);
+        let _ = rustix::fs::futimens(&dst, &times);
+    } else {
+        return Err(other(&format!("不支持复制特殊文件：{}", name.to_string_lossy())));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn setup() -> (tempfile::TempDir, Fs) {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path().join("root");
+        fs::create_dir_all(r.join("a/b")).unwrap();
+        fs::create_dir(r.join("dst")).unwrap();
+        fs::write(r.join("a/b/f.txt"), "hello").unwrap();
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000);
+        File::open(r.join("a/b")).unwrap().set_modified(old).unwrap();
+        fs::set_permissions(r.join("a/b"), std::os::unix::fs::PermissionsExt::from_mode(0o750)).unwrap();
+        fs::write(t.path().join("secret"), "x").unwrap();
+        std::os::unix::fs::symlink("../secret", r.join("out")).unwrap();
+        std::os::unix::fs::symlink("/etc", r.join("etc")).unwrap();
+        std::os::unix::fs::symlink("../a", r.join("dst/loop")).unwrap();
+        let f = Fs::open(&r).unwrap();
+        (t, f)
+    }
+    fn p(s: &str) -> PathBuf {
+        rel(s).unwrap()
+    }
+
+    #[test]
+    fn cannot_leave_root() {
+        let (_t, f) = setup();
+        assert!(rel("/a/../../x").is_err());
+        assert!(f.read(&p("/out")).is_err());
+        assert!(f.list(&p("/etc")).is_err());
+        assert!(f.read(&p("/etc/passwd")).is_err());
+        let e = f.list(&p("/")).unwrap();
+        assert!(e.iter().find(|e| e.name == "out").unwrap().bad);
+        let sub = f.sub(&p("/dst")).unwrap();
+        assert!(sub.list(&p("/loop")).is_err(), "a share must not follow links out of itself");
+    }
+
+    #[test]
+    fn copy_move_and_conflicts() {
+        let (t, f) = setup();
+        let r = t.path().join("root");
+        assert_eq!(f.transfer(&p("/a"), &p("/dst"), false, Conflict::Fail, &NoCancel).unwrap(), p("/dst/a"));
+        assert_eq!(fs::read(r.join("dst/a/b/f.txt")).unwrap(), b"hello");
+        for f in ["a", "a/b", "a/b/f.txt"] {
+            let (x, y) = (fs::metadata(r.join(f)).unwrap(), fs::metadata(r.join("dst").join(f)).unwrap());
+            assert_eq!((x.modified().unwrap(), x.permissions()), (y.modified().unwrap(), y.permissions()), "{f}");
+        }
+        let e = f.transfer(&p("/a"), &p("/dst"), false, Conflict::Fail, &NoCancel).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(f.transfer(&p("/a"), &p("/dst"), true, Conflict::Rename, &NoCancel).unwrap(), p("/dst/a (1)"));
+        assert!(!r.join("a").exists());
+        fs::write(r.join("f.txt"), "new").unwrap();
+        f.transfer(&p("/f.txt"), &p("/dst/a/b"), true, Conflict::Overwrite, &NoCancel).unwrap();
+        assert_eq!(fs::read(r.join("dst/a/b/f.txt")).unwrap(), b"new");
+        // Same directory: duplicate is fine, overwriting itself is not.
+        assert_eq!(f.transfer(&p("/dst/a/b/f.txt"), &p("/dst/a/b"), false, Conflict::Rename, &NoCancel).unwrap(), p("/dst/a/b/f (1).txt"));
+        assert!(f.transfer(&p("/dst/a/b/f.txt"), &p("/dst/a/b"), false, Conflict::Overwrite, &NoCancel).is_err());
+    }
+
+    #[test]
+    fn no_copy_into_itself_even_through_a_link() {
+        let (t, f) = setup();
+        assert!(f.transfer(&p("/a"), &p("/a/b"), false, Conflict::Fail, &NoCancel).is_err());
+        assert!(f.transfer(&p("/a"), &p("/dst/loop/b"), false, Conflict::Fail, &NoCancel).is_err());
+        assert_eq!(fs::read_dir(t.path().join("root/a/b")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn failed_copy_leaves_nothing() {
+        struct Stop;
+        impl Progress for Stop {
+            fn bytes(&self, n: u64) -> bool {
+                n == 0
+            }
+        }
+        let (t, f) = setup();
+        assert!(f.transfer(&p("/a"), &p("/dst"), false, Conflict::Fail, &Stop).is_err());
+        assert_eq!(fs::read_dir(t.path().join("root/dst")).unwrap().count(), 1);
+        assert!(t.path().join("root/a/b/f.txt").exists());
+    }
+
+    #[test]
+    fn delete_does_not_follow_links_or_touch_root() {
+        let (t, f) = setup();
+        f.delete(&p("/dst"), &NoCancel).unwrap();
+        assert!(t.path().join("root/a/b/f.txt").exists());
+        f.delete(&p("/out"), &NoCancel).unwrap();
+        assert!(t.path().join("secret").exists());
+        assert!(f.delete(&p("/"), &NoCancel).is_err());
+    }
+
+    #[test]
+    fn rename_never_replaces() {
+        let (_t, f) = setup();
+        assert_eq!(f.rename(&p("/a"), "dst").unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        f.rename(&p("/a"), "c").unwrap();
+        assert!(f.metadata(&p("/c/b/f.txt")).is_ok());
+    }
+}

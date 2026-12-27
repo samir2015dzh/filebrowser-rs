@@ -1,0 +1,605 @@
+// 无框架、无构建步骤。所有来自服务器的文字都用 textContent 写入。
+const $ = (s) => document.querySelector(s);
+const app = $('#app');
+const share = location.pathname.match(/^\/s\/([0-9a-f]+)$/)?.[1];
+const base = share ? `/api/public/${share}` : '/api';
+
+function h(tag, props = {}, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (v === undefined || v === false) continue;
+    if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (k in el && k !== 'list' && k !== 'form') el[k] = v;
+    else el.setAttribute(k, v);
+  }
+  el.append(...kids.flat().filter((k) => k != null && k !== false));
+  return el;
+}
+
+const ICONS = {
+  dir: ['#f0b63a', 'M2 6a2 2 0 0 1 2-2h5l2 2.5h9a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z'],
+  video: ['#b2476b', 'M4 4h16a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zm6 4.5v7l6-3.5z'],
+  audio: ['#7a5bb0', 'M9 4l11-2v13.5a3 3 0 1 1-2-2.8V7L11 8.300v9.200a3 3 0 1 1-2-2.800z'],
+  image: ['#3d8b5f', 'M4 4h16a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zm1 13h14l-5-7-3.500 4.500L8.500 12z'],
+  file: ['#8a9497', 'M6 2h8l5 5v14a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1zm7 1.500V8h4.500z'],
+};
+const KINDS = {
+  video: /\.(mkv|mp4|avi|mov|ts|m2ts|wmv|flv|webm|rmvb|iso|mpg|m4v)$/i,
+  audio: /\.(mp3|flac|m4a|aac|ogg|opus|wav|ape|wma|dsf|dff)$/i,
+  image: /\.(jpe?g|png|gif|webp|heic|avif|bmp|svg|tiff?)$/i,
+};
+function icon(name, dir) {
+  const kind = dir ? 'dir' : Object.keys(KINDS).find((k) => KINDS[k].test(name)) ?? 'file';
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('aria-hidden', 'true');
+  const p = document.createElementNS(ns, 'path');
+  p.setAttribute('fill', ICONS[kind][0]);
+  p.setAttribute('fill-rule', 'evenodd');
+  p.setAttribute('d', ICONS[kind][1]);
+  svg.append(p);
+  return svg;
+}
+
+const size = (n) => {
+  const u = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+  let i = 0;
+  for (; n >= 1024 && i < 5; i++) n /= 1024;
+  return `${i && n < 100 ? n.toFixed(1) : Math.round(n)} ${u[i]}`;
+};
+const pad = (n) => String(n).padStart(2, '0');
+const date = (s) => {
+  const d = new Date(s * 1000);
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+};
+const join = (dir, name) => (dir === '/' ? '' : dir) + '/' + name;
+const query = (o) => '?' + new URLSearchParams(Object.entries(o).filter(([, v]) => v != null));
+const link = (path) => '#' + encodeURI(path).replace(/#/g, '%23').replace(/\?/g, '%3F');
+
+let toastTimer;
+function toast(msg) {
+  $('#toast').textContent = msg;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => ($('#toast').textContent = ''), 4000);
+}
+
+async function api(method, path, body) {
+  let r;
+  try {
+    r = await fetch(path, {
+      method,
+      headers: { 'X-Requested-With': 'fb', ...(body && { 'Content-Type': 'application/json' }) },
+      body: body && JSON.stringify(body),
+    });
+  } catch {
+    throw Object.assign(new Error('连接不上服务器'), { status: 0 });
+  }
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw Object.assign(new Error(data.error || `请求失败 (${r.status})`), { status: r.status });
+  return data;
+}
+/** 执行操作；登录过期时回到登录页，其余错误用提示条显示。 */
+async function attempt(fn) {
+  try {
+    return await fn();
+  } catch (e) {
+    if (e.status === 401) start();
+    else toast(e.message);
+  }
+}
+
+/** 弹窗。buttons 为 [文字, 值, 样式]；返回值 null 表示取消。submit 抛错时弹窗保持打开。 */
+function dialog(title, fields, buttons, submit = (v) => v) {
+  return new Promise((resolve) => {
+    const error = h('p', { className: 'error', role: 'alert' });
+    const form = h('form', { className: 'form', onsubmit: async (e) => {
+      e.preventDefault();
+      const all = [...form.querySelectorAll('button')];
+      all.forEach((b) => (b.disabled = true));
+      try {
+        const r = await submit(e.submitter?.value ?? true, form.elements);
+        resolve(r);
+        d.close();
+      } catch (x) {
+        error.textContent = x.message;
+      }
+      all.forEach((b) => (b.disabled = false));
+    } },
+      h('h1', {}, title), fields, error,
+      h('div', { className: 'actions' },
+        h('button', { type: 'button', onclick: () => d.close() }, buttons.length ? '取消' : '关闭'),
+        buttons.map(([text, value, cls]) => h('button', { value, className: cls ?? 'main' }, text))));
+    const d = h('dialog', { onclose: () => { resolve(null); d.remove(); } }, form);
+    document.body.append(d);
+    d.showModal();
+    const input = form.querySelector('input:not([type=checkbox])');
+    input?.focus();
+    const dot = input?.dataset.stem !== undefined ? input.value.lastIndexOf('.') : -1;
+    if (input?.value) input.setSelectionRange(0, dot > 0 ? dot : input.value.length);
+  });
+}
+const field = (text, props) => h('label', {}, text, h('input', props));
+const check = (text, props) => h('label', { className: 'check' }, h('input', { type: 'checkbox', ...props }), text);
+
+// ---- 状态 ----
+let user = null;
+let view = { path: '/', items: [] };
+let picked = new Set();
+let clip = null; // { paths, move }
+const prefs = { sort: 'name', hidden: false, ...JSON.parse(localStorage.getItem('prefs') || '{}') };
+const savePrefs = () => localStorage.setItem('prefs', JSON.stringify(prefs));
+
+function here() {
+  let p = '/';
+  try { p = decodeURIComponent(location.hash.slice(1)) || '/'; } catch { /* 手工改坏的地址 */ }
+  return p;
+}
+
+// ---- 登录 ----
+function login(message = '') {
+  user = null;
+  const error = h('p', { className: 'error', role: 'alert' }, message);
+  const submit = async (e) => {
+    e.preventDefault();
+    const f = e.target.elements;
+    error.textContent = '';
+    try {
+      if (share) await api('POST', base + '/auth', { password: f.password.value });
+      else user = await api('POST', '/api/login', { name: f.username.value, password: f.password.value });
+      route();
+    } catch (x) { error.textContent = x.message; }
+  };
+  app.replaceChildren(h('div', { className: 'center' }, h('form', { className: 'form', onsubmit: submit },
+    h('img', { src: '/icon.svg', alt: '' }),
+    h('h1', {}, share ? '这个分享需要密码' : '登录'),
+    !share && field('用户名', { name: 'username', autocomplete: 'username', required: true, autocapitalize: 'off' }),
+    field('密码', { name: 'password', type: 'password', autocomplete: share ? 'off' : 'current-password', required: true }),
+    error, h('button', { className: 'main' }, share ? '打开' : '登录'))));
+  app.querySelector('input').focus();
+}
+
+// ---- 页面框架 ----
+function frame(...content) {
+  const search = h('form', { role: 'search', onsubmit: (e) => {
+    e.preventDefault();
+    const q = e.target.elements.q.value.trim();
+    if (q) location.hash = '!search/' + encodeURIComponent(q);
+  } }, h('input', { name: 'q', type: 'search', placeholder: '搜索全部文件', 'aria-label': '搜索全部文件', enterKeyHint: 'search' }));
+  const head = h('header', {},
+    h('a', { className: 'home', href: '#/', ariaLabel: '回到根目录' }, h('img', { src: '/icon.svg', alt: '' })),
+    !share && search,
+    !share && h('nav', {},
+      h('button', { className: 'flat', onclick: () => (location.hash = '!shares') }, '分享'),
+      h('button', { className: 'flat', onclick: () => (location.hash = '!settings') }, '设置')));
+  app.replaceChildren(head, h('main', {}, ...content));
+  return search;
+}
+
+// ---- 文件列表 ----
+const ORDER = {
+  name: (a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true }),
+  size: (a, b) => b.size - a.size || ORDER.name(a, b),
+  mtime: (a, b) => b.mtime - a.mtime,
+};
+const canEdit = () => !share;
+const visible = () => view.items
+  .filter((i) => prefs.hidden || !i.name.startsWith('.'))
+  .sort((a, b) => b.dir - a.dir || ORDER[prefs.sort](a, b));
+
+async function files(path) {
+  const data = await api('GET', (share ? base : '/api/list') + query({ path }));
+  if (here() !== path && !(path === '/' && here() === '')) return;
+  if (view.path !== path) picked.clear();
+  view = { ...data, path };
+  if (data.file) return single(data);
+  const names = new Set(data.items.map((i) => i.name));
+  picked = new Set([...picked].filter((n) => names.has(n)));
+  draw();
+}
+
+function single(d) {
+  document.title = d.name;
+  frame(h('div', { className: 'single' }, icon(d.name), h('h1', {}, d.name),
+    h('p', { className: 'soft' }, `${size(d.file.size)}，修改于 ${date(d.file.mtime)}`),
+    h('button', { className: 'main', onclick: () => download(base + '/file') }, '下载')));
+}
+
+function draw() {
+  const { path, items } = view;
+  const parts = path.split('/').filter(Boolean);
+  const root = share ? view.name : '全部文件';
+  document.title = parts.at(-1) ?? root;
+  const crumbs = h('nav', { className: 'crumbs', ariaLabel: '路径' }, h('a', { href: '#/' }, root),
+    parts.flatMap((p, i) => [h('i', {}, '/'), h('a', { href: link('/' + parts.slice(0, i + 1).join('/')) }, p)]));
+  const sort = h('select', { ariaLabel: '排序', onchange: (e) => { prefs.sort = e.target.value; savePrefs(); draw(); } },
+    [['name', '按名称'], ['mtime', '按时间'], ['size', '按大小']].map(([v, t]) => h('option', { value: v, selected: prefs.sort === v }, t)));
+  const shown = visible();
+  const hiddenCount = items.filter((i) => i.name.startsWith('.')).length;
+  const tools = h('div', { className: 'tools' },
+    (canEdit() || view.upload) && h('button', { className: 'main', onclick: () => pick(false) }, '上传'),
+    canEdit() && h('button', { onclick: () => pick(true) }, '上传文件夹'),
+    canEdit() && h('button', { onclick: mkdir }, '新建文件夹'),
+    shown.length > 0 && h('button', { onclick: () => {
+      picked = picked.size === shown.length ? new Set() : new Set(shown.filter((i) => !i.bad).map((i) => i.name));
+      draw();
+    } }, picked.size && picked.size === shown.length ? '取消全选' : '全选'),
+    sort,
+    hiddenCount > 0 && h('button', { className: 'flat', onclick: () => { prefs.hidden = !prefs.hidden; savePrefs(); draw(); } },
+      prefs.hidden ? '不显示隐藏文件' : `显示 ${hiddenCount} 个隐藏文件`),
+    h('span', { className: 'soft' }, `${shown.length} 项` + (view.total ? `，剩余 ${size(view.free)} / ${size(view.total)}` : '')));
+  frame(crumbs, tools, shown.length ? h('ul', { className: 'list' }, shown.map(row)) : h('p', { className: 'empty' }, '这个文件夹是空的'));
+  bar();
+}
+
+function row(i) {
+  const path = join(view.path, i.name);
+  const box = h('input', { type: 'checkbox', checked: picked.has(i.name), disabled: i.bad, ariaLabel: `选择 ${i.name}`, onchange: () => {
+    box.checked ? picked.add(i.name) : picked.delete(i.name);
+    li.classList.toggle('on', box.checked);
+    bar();
+  } });
+  const text = h('span', {}, i.name,
+    h('small', { className: 'meta' }, i.bad ? '' : i.dir ? date(i.mtime) : `${size(i.size)} · ${date(i.mtime)}`),
+    i.bad && h('small', {}, '无法打开：链接失效、指向目录外，或文件名编码不受支持'));
+  const open = i.bad ? h('div', { className: 'open' }, icon(i.name, i.dir), text)
+    : i.dir ? h('a', { className: 'open', href: link(path) }, icon('', true), text)
+      : h('a', { className: 'open', href: base + '/file' + query({ path }), download: i.name }, icon(i.name), text);
+  const li = h('li', { className: picked.has(i.name) ? 'on' : '' },
+    h('label', { className: 'tick' }, box), open,
+    h('span', { className: 'num' }, i.dir || i.bad ? '' : size(i.size)),
+    h('span', { className: 'num' }, date(i.mtime)),
+    i.bad ? h('span') : h('button', { className: 'flat', ariaLabel: `${i.name} 的操作`, onclick: () => menu(i) }, '⋯'));
+  return li;
+}
+
+function actions(names) {
+  const paths = names.map((n) => join(view.path, n));
+  const one = names.length === 1 ? view.items.find((i) => i.name === names[0]) : null;
+  return [
+    ['下载', () => fetchItems(names)],
+    canEdit() && one && ['分享', () => newShare(one)],
+    canEdit() && one && ['重命名', () => rename(one)],
+    canEdit() && ['复制', () => { clip = { paths, move: false }; picked.clear(); draw(); }],
+    canEdit() && ['移动', () => { clip = { paths, move: true }; picked.clear(); draw(); }],
+    canEdit() && ['删除', () => remove(names), 'bad'],
+  ].filter(Boolean);
+}
+
+function menu(i) {
+  const d = h('dialog', { onclose: () => d.remove(), onclick: (e) => e.target === d && d.close() },
+    h('h1', {}, i.name),
+    h('div', { className: 'menu' }, actions([i.name]).map(([t, fn, cls]) => h('button', { className: cls ?? '', onclick: () => { d.close(); fn(); } }, t)),
+      h('button', { className: 'soft', onclick: () => d.close() }, '取消')));
+  document.body.append(d);
+  d.showModal();
+}
+
+function bar() {
+  $('.bar')?.remove();
+  if (clip) {
+    const n = clip.paths.length;
+    app.append(h('div', { className: 'bar' }, h('b', {}, `${clip.move ? '移动' : '复制'} ${n} 项`),
+      h('button', { onclick: paste }, '放到这里'),
+      h('button', { onclick: () => { clip = null; bar(); } }, '取消')));
+  } else if (picked.size) {
+    app.append(h('div', { className: 'bar' }, h('b', {}, `已选 ${picked.size} 项`),
+      actions([...picked]).map(([t, fn]) => h('button', { onclick: fn }, t)),
+      h('button', { onclick: () => { picked.clear(); draw(); } }, '取消')));
+  }
+}
+
+function download(href) {
+  const a = h('a', { href, download: '' });
+  document.body.append(a);
+  a.click();
+  a.remove();
+}
+
+function fetchItems(names) {
+  const one = view.items.find((i) => i.name === names[0]);
+  if (names.length === 1 && !one.dir) return download(base + '/file' + query({ path: join(view.path, one.name) }));
+  const url = base + '/zip' + query({ path: view.path, names: JSON.stringify(names) });
+  // 反向代理常把请求行限制在 8 KB。
+  if (url.length > 7500) return toast('选中的项目太多，请分批下载，或到上一级下载整个文件夹');
+  download(url);
+}
+
+const reload = () => files(view.path);
+
+async function mkdir() {
+  const done = await dialog('新建文件夹', field('名称', { name: 'title', required: true, autocomplete: 'off' }), [['创建', 'ok']],
+    (_, f) => api('POST', '/api/mkdir', { path: join(view.path, f.title.value) }));
+  if (done) attempt(reload);
+}
+
+async function rename(i) {
+  const props = { name: 'title', required: true, value: i.name, autocomplete: 'off' };
+  if (!i.dir) props['data-stem'] = '';
+  const done = await dialog('重命名', field('新名称', props), [['保存', 'ok']],
+    (_, f) => f.title.value === i.name || api('POST', '/api/rename', { path: join(view.path, i.name), name: f.title.value }));
+  if (done) { picked.clear(); attempt(reload); }
+}
+
+async function remove(names) {
+  const what = names.length === 1 ? `「${names[0]}」` : `选中的 ${names.length} 项`;
+  const yes = await dialog(`删除${what}？`, h('p', {}, '会从磁盘上永久删除，无法恢复。'), [['永久删除', 'yes', 'bad']]);
+  if (yes) attempt(async () => {
+    const job = await api('POST', '/api/delete', { paths: names.map((n) => join(view.path, n)) });
+    picked.clear();
+    track(job);
+  });
+}
+
+const CLASH = [['跳过', 'skip', ''], ['覆盖', 'overwrite', 'bad'], ['保留两者', 'rename']];
+
+async function paste() {
+  const { paths, move } = clip;
+  const to = view.path;
+  const send = (conflict) => api('POST', '/api/transfer', { paths, to, move, conflict });
+  await attempt(async () => {
+    let job;
+    try {
+      job = await send('fail');
+    } catch (e) {
+      if (e.status !== 409) throw e;
+      const how = await dialog('已有同名项目', h('p', {}, `${e.message}。覆盖只对文件有效，同名文件夹不会合并。`), CLASH.slice(1));
+      if (!how) return;
+      job = await send(how);
+    }
+    clip = null;
+    bar();
+    track(job);
+  });
+}
+
+// ---- 后台任务 ----
+const watching = new Map();
+let polling;
+function track(job) {
+  if (job.finished) {
+    if (job.error) toast(`${job.label}：${job.error}`);
+    return attempt(reload);
+  }
+  watching.set(job.id, job);
+  tasks();
+  polling ??= setInterval(poll, 1000);
+}
+async function poll() {
+  const all = await api('GET', '/api/jobs').catch(() => null);
+  if (!all) return;
+  for (const id of [...watching.keys()]) {
+    const j = all.find((x) => x.id === id);
+    if (j && !j.finished) { watching.set(id, j); continue; }
+    watching.delete(id);
+    toast(j?.error ? `${j.label}：${j.error}` : `${j?.label ?? '任务'}：完成`);
+    if (!location.hash.startsWith('#!')) attempt(reload);
+  }
+  if (!watching.size) polling = clearInterval(polling);
+  tasks();
+}
+
+// ---- 上传 ----
+const queue = [];
+let current = null;
+const uploads = { done: 0, failed: 0 };
+
+function pick(folder) {
+  const input = h('input', { type: 'file', multiple: true, onchange: () => enqueue([...input.files].map((f) => [f, f.webkitRelativePath || f.name])) });
+  if (folder) input.webkitdirectory = true;
+  input.click();
+}
+
+async function enqueue(list) {
+  if (!list.length) return;
+  const dir = view.path;
+  const have = new Set(view.items.map((i) => i.name));
+  const clash = list.filter(([, name]) => have.has(name));
+  let conflict = 'fail';
+  if (clash.length && !share) {
+    conflict = await dialog(`已有 ${clash.length} 个同名文件`, h('p', {}, clash.slice(0, 5).map((c) => c[1]).join('、') + (clash.length > 5 ? ' 等' : '')), CLASH);
+    if (!conflict) return;
+    if (conflict === 'skip') list = list.filter(([, name]) => !have.has(name));
+  }
+  if (conflict === 'skip') conflict = 'fail';
+  queue.push(...list.map(([file, name]) => ({ file, path: join(dir, name), conflict, dir })));
+  if (!current) next();
+  tasks();
+}
+
+function next() {
+  const u = queue.shift();
+  current = u ?? null;
+  if (!u) {
+    if (uploads.done || uploads.failed) toast(`上传完成 ${uploads.done} 个` + (uploads.failed ? `，失败 ${uploads.failed} 个` : ''));
+    uploads.done = uploads.failed = 0;
+    return tasks();
+  }
+  const x = (u.xhr = new XMLHttpRequest());
+  x.open('PUT', base + '/upload' + query({ path: u.path, conflict: u.conflict, mtime: u.file.lastModified }));
+  x.setRequestHeader('X-Requested-With', 'fb');
+  let last = 0;
+  x.upload.onprogress = (e) => {
+    u.sent = e.loaded;
+    if (Date.now() - last > 300) { last = Date.now(); tasks(); }
+  };
+  x.onloadend = () => {
+    if (x.status === 200) uploads.done++;
+    else if (!u.cancelled) {
+      uploads.failed++;
+      let msg = '连接中断';
+      try { msg = JSON.parse(x.responseText).error ?? msg; } catch { /* 没有响应内容 */ }
+      toast(`${u.file.name}：${msg}`);
+    }
+    if (u.dir === view.path && !location.hash.startsWith('#!') && (!queue.length || uploads.done % 20 === 0)) attempt(reload);
+    next();
+  };
+  x.send(u.file);
+  tasks();
+}
+
+function tasks() {
+  const bar = (v, max) => h('progress', max ? { value: v, max } : {});
+  const out = [];
+  if (current) {
+    out.push(h('div', { className: 'task' },
+      h('div', {}, h('span', {}, `上传 ${current.file.name}`), queue.length > 0 && h('small', {}, `还有 ${queue.length} 个`),
+        h('button', { onclick: () => { queue.length = 0; current.cancelled = true; current.xhr.abort(); } }, '取消')),
+      bar(current.sent ?? 0, current.file.size), h('small', { className: 'soft' }, `${size(current.sent ?? 0)} / ${size(current.file.size)}`)));
+  }
+  for (const j of watching.values()) {
+    out.push(h('div', { className: 'task' },
+      h('div', {}, h('span', {}, j.label), h('button', { onclick: () => attempt(() => api('POST', '/api/jobs/cancel', { id: j.id })) }, '取消')),
+      bar(j.done, j.total), j.total > 0 && h('small', { className: 'soft' }, `${size(j.done)} / ${size(j.total)}`)));
+  }
+  $('#tasks').replaceChildren(...out);
+}
+window.addEventListener('beforeunload', (e) => current && e.preventDefault());
+
+const droppable = () => $('.crumbs') && (canEdit() || view.upload);
+addEventListener('dragover', (e) => { if (droppable()) { e.preventDefault(); document.body.classList.add('drop'); } });
+addEventListener('dragleave', (e) => !e.relatedTarget && document.body.classList.remove('drop'));
+addEventListener('drop', async (e) => {
+  document.body.classList.remove('drop');
+  if (!droppable()) return;
+  e.preventDefault();
+  const list = [];
+  const walk = async (entry, prefix) => {
+    if (entry.isFile) return list.push([await new Promise((ok, no) => entry.file(ok, no)), prefix + entry.name]);
+    const reader = entry.createReader();
+    for (;;) {
+      const batch = await new Promise((ok, no) => reader.readEntries(ok, no));
+      if (!batch.length) return;
+      for (const c of batch) await walk(c, `${prefix}${entry.name}/`);
+    }
+  };
+  const entries = [...e.dataTransfer.items].map((i) => i.webkitGetAsEntry()).filter(Boolean);
+  await attempt(async () => { for (const x of entries) await walk(x, ''); });
+  enqueue(list);
+});
+
+// ---- 搜索 ----
+async function search(q) {
+  const { items, more } = await api('GET', '/api/search' + query({ q }));
+  document.title = `搜索 ${q}`;
+  const rows = items.map((i) => {
+    const path = join(i.dir, i.name);
+    return h('li', {}, h('span'),
+      h('a', { className: 'open', href: link(i.is_dir ? path : i.dir) }, icon(i.name, i.is_dir), h('span', {}, i.name, h('small', {}, i.dir))),
+      h('span', { className: 'num' }), h('span', { className: 'num' }),
+      i.is_dir ? h('span') : h('button', { className: 'flat', ariaLabel: `下载 ${i.name}`, title: '下载', onclick: () => download('/api/file' + query({ path })) }, '↓'));
+  });
+  frame(h('h1', {}, items.length ? `“${q}”的搜索结果` : `没有找到“${q}”`),
+    h('p', { className: 'soft' }, more ? `只显示前 ${items.length} 项，可以多加几个词缩小范围。` : items.length ? `共 ${items.length} 项` : '只搜索文件名和文件夹名。多个词用空格分开，也会匹配上级文件夹的名字。'),
+    h('ul', { className: 'list' }, rows)).elements.q.value = q;
+}
+
+// ---- 分享 ----
+const shareUrl = (s) => `${location.origin}/s/${s.token}`;
+async function copy(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast('链接已复制');
+  } catch {
+    // 非 HTTPS 页面不能写剪贴板。
+    await dialog('复制链接', field('链接', { value: text, readOnly: true }), []);
+  }
+}
+
+async function newShare(i) {
+  const s = await dialog(`分享「${i.name}」`, [
+    field('密码（可选）', { name: 'password', autocomplete: 'off', placeholder: '不填则任何拿到链接的人都能打开，至少 8 位' }),
+    h('label', {}, '有效期', h('select', { name: 'days' }, [[1, '1 天'], [7, '7 天'], [30, '30 天'], [0, '永久']].map(([v, t]) => h('option', { value: v, selected: v === 7 }, t)))),
+    i.dir && check('允许对方上传文件', { name: 'upload' }),
+  ], [['创建链接', 'ok']], (_, f) => api('POST', '/api/shares', {
+    path: join(view.path, i.name), password: f.password.value || null, days: +f.days.value, upload: !!f.upload?.checked,
+  }));
+  if (s) copy(shareUrl(s));
+}
+
+async function shares() {
+  const list = await api('GET', '/api/shares');
+  document.title = '分享';
+  const now = Date.now() / 1000;
+  frame(h('h1', {}, '分享'), list.length ? h('ul', { className: 'cards' }, list.map((s) => h('li', {},
+    h('div', {}, s.path, h('small', {}, [
+      s.expires ? (s.expires < now ? '已过期' : `${date(s.expires)} 到期`) : '永久有效',
+      s.has_password && '有密码', s.upload && '可上传'].filter(Boolean).join(' · '))),
+    h('button', { onclick: () => copy(shareUrl(s)) }, '复制链接'),
+    h('button', { className: 'bad', onclick: () => attempt(async () => { await api('DELETE', '/api/shares' + query({ token: s.token })); shares(); }) }, '取消分享'))))
+    : h('p', { className: 'empty' }, '还没有分享。在文件旁的 ⋯ 菜单里可以创建。'));
+}
+
+// ---- 设置 ----
+async function settings() {
+  const [st, list] = await Promise.all([api('GET', '/api/status'), user.admin ? api('GET', '/api/users') : []]);
+  document.title = '设置';
+  const error = h('p', { className: 'error', role: 'alert' });
+  const change = async (e) => {
+    e.preventDefault();
+    const f = e.target.elements;
+    error.textContent = '';
+    try {
+      await api('POST', '/api/password', { old: f.old.value, new: f.fresh.value });
+      login('密码已修改，请重新登录');
+    } catch (x) { error.textContent = x.message; }
+  };
+  const add = async () => {
+    const done = await dialog('添加账号', [
+      h('p', { className: 'soft' }, '每个账号都能读写全部文件。'),
+      field('用户名', { name: 'username', required: true, autocomplete: 'off', autocapitalize: 'off' }),
+      field('密码', { name: 'password', type: 'password', required: true, minLength: 8, autocomplete: 'new-password' }),
+      check('管理员（可以管理账号）', { name: 'admin' })], [['添加', 'ok']],
+    (_, f) => api('POST', '/api/users', { name: f.username.value, password: f.password.value, admin: f.admin.checked }));
+    if (done) attempt(settings);
+  };
+  const del = async (u) => {
+    if (await dialog(`删除账号「${u.name}」？`, h('p', {}, '文件不受影响，该账号会立即退出登录。'), [['删除', 'yes', 'bad']]))
+      attempt(async () => { await api('DELETE', '/api/users' + query({ id: u.id })); settings(); });
+  };
+  frame(h('h1', {}, '设置'),
+    h('h2', {}, '搜索索引'),
+    h('p', {}, `${st.files.toLocaleString()} 个文件，${st.dirs.toLocaleString()} 个文件夹。`,
+      st.scanning ? '正在检查变化…' : st.last_scan ? `上次检查：${date(st.last_scan)}，用时 ${(st.last_scan_ms / 1000).toFixed(1)} 秒，更新了 ${st.last_read} 个文件夹。` : ''),
+    st.errors > 0 && h('p', { className: 'error' }, `有 ${st.errors} 个文件夹读取失败，详见日志。`),
+    h('button', { disabled: st.scanning, onclick: () => attempt(async () => { await api('POST', '/api/rescan'); setTimeout(() => location.hash === '#!settings' && attempt(settings), 1500); }) }, '立即检查'),
+    user.admin && [h('h2', {}, '账号'), h('ul', { className: 'cards' }, list.map((u) => h('li', {},
+      h('div', {}, u.name, h('small', {}, u.admin ? '管理员' : '普通账号')),
+      u.id !== user.id && h('button', { className: 'bad', onclick: () => del(u) }, '删除')))),
+    h('p', {}, h('button', { onclick: add }, '添加账号'))],
+    h('h2', {}, '修改密码'),
+    h('form', { className: 'form narrow', onsubmit: change },
+      h('input', { hidden: true, autocomplete: 'username', value: user.name }),
+      field('当前密码', { name: 'old', type: 'password', required: true, autocomplete: 'current-password' }),
+      field('新密码（至少 8 位）', { name: 'fresh', type: 'password', required: true, minLength: 8, autocomplete: 'new-password' }),
+      error, h('div', {}, h('button', {}, '修改密码'))),
+    h('h2', {}, `当前账号：${user.name}`),
+    h('button', { onclick: () => attempt(async () => { await api('POST', '/api/logout'); login(); }) }, '退出登录'));
+}
+
+// ---- 入口 ----
+async function route() {
+  $('.bar')?.remove();
+  const page = location.hash.slice(1);
+  try {
+    if (share) await files(here());
+    else if (page.startsWith('!search/')) await search(decodeURIComponent(page.slice(8)));
+    else if (page === '!shares') await shares();
+    else if (page === '!settings') await settings();
+    else await files(here());
+  } catch (e) {
+    if (e.status === 401) return login();
+    frame(h('div', { className: 'empty' }, h('p', {}, e.message), !(share && e.status === 404 && here() === '/') && h('a', { href: '#/' }, h('button', {}, '回到根目录'))));
+  }
+}
+async function start() {
+  if (share) return route();
+  try {
+    user = await api('GET', '/api/me');
+  } catch (e) {
+    return e.status === 401 ? login() : app.replaceChildren(h('p', { className: 'empty' }, e.message));
+  }
+  route();
+}
+addEventListener('hashchange', () => { scrollTo(0, 0); route(); });
+start();
