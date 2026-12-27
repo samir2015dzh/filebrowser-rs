@@ -154,6 +154,7 @@ function login(message = '') {
           return f.code.focus();
         }
         user = r;
+        resume();
       }
       route();
     } catch (x) {
@@ -577,7 +578,7 @@ async function changeName() {
 }
 
 async function settings() {
-  const [st, list] = await Promise.all([api('GET', '/api/status'), user.admin ? api('GET', '/api/users') : []]);
+  const [st, list, guard] = await Promise.all([api('GET', '/api/status'), user.admin ? api('GET', '/api/users') : [], user.admin && api('GET', '/api/bans')]);
   document.title = '设置';
   const error = h('p', { className: 'error', role: 'alert' });
   const change = async (e) => {
@@ -613,12 +614,18 @@ async function settings() {
     u.admin ? '取消管理员' : '设为管理员'),
     u.totp && h('button', { onclick: () => edit(u, `关闭「${u.name}」的两步验证？`, '对方手机丢失时使用。之后只凭密码就能登录，该账号会立即退出登录。', ['关闭两步验证', 'yes', 'bad'], { totp_off: true }) }, '关闭两步验证'),
     h('button', { className: 'bad', onclick: () => del(u) }, '删除')];
+  const info = h('p');
+  const again = h('button', { onclick: () => attempt(async () => { await api('POST', '/api/rescan'); again.disabled = true; setTimeout(watch, 500); }) }, '立即检查');
+  const showIndex = (s) => {
+    info.textContent = `${s.files.toLocaleString()} 个文件，${s.dirs.toLocaleString()} 个文件夹。`
+      + (s.scanning ? `正在检查：${s.at ?? '…'}` : s.last_scan ? `上次检查：${date(s.last_scan)}，用时 ${(s.last_scan_ms / 1000).toFixed(1)} 秒，更新了 ${s.last_read} 个文件夹。` : '')
+      + (s.errors > 0 ? `有 ${s.errors} 个文件夹读取失败，详见日志。` : '');
+    again.disabled = s.scanning;
+    if (s.scanning) setTimeout(watch, 1500);
+  };
+  const watch = () => info.isConnected && attempt(async () => showIndex(await api('GET', '/api/status')));
   frame(h('h1', {}, '设置'),
-    h('h2', {}, '搜索索引'),
-    h('p', {}, `${st.files.toLocaleString()} 个文件，${st.dirs.toLocaleString()} 个文件夹。`,
-      st.scanning ? '正在检查变化…' : st.last_scan ? `上次检查：${date(st.last_scan)}，用时 ${(st.last_scan_ms / 1000).toFixed(1)} 秒，更新了 ${st.last_read} 个文件夹。` : ''),
-    st.errors > 0 && h('p', { className: 'error' }, `有 ${st.errors} 个文件夹读取失败，详见日志。`),
-    h('button', { disabled: st.scanning, onclick: () => attempt(async () => { await api('POST', '/api/rescan'); setTimeout(() => location.hash === '#!settings' && attempt(settings), 1500); }) }, '立即检查'),
+    h('h2', {}, '搜索索引'), info, again,
     h('h2', {}, '我的账号'),
     h('ul', { className: 'cards' },
       h('li', {}, h('div', {}, user.name, h('small', {}, user.admin ? '管理员' : '普通账号')),
@@ -631,12 +638,22 @@ async function settings() {
         h('div', {}, u.name, h('small', {}, [u.admin ? '管理员' : '普通账号', u.totp && '已开启两步验证'].filter(Boolean).join(' · '))), others(u))))
         : h('p', { className: 'soft' }, '只有你一个账号。不能删除正在使用的账号；想换名字，直接修改用户名即可。'),
       h('p', {}, h('button', { onclick: add }, '添加账号'))],
+    guard && [h('h2', {}, '登录保护'),
+      h('p', {}, guard.tries ? `同一个 IP 累计输错 ${guard.tries} 次会被封禁 ${guard.hours} 小时，一小时没有输错则重新计数。已登录的设备不受影响。` : 'IP 封禁已关闭（FB_BAN_TRIES=0）。'),
+      h('p', {}, `你当前的 IP：${guard.me}`, guard.private && '（内网地址，不会被封禁）'),
+      guard.private && h('p', { className: 'soft' }, '如果你现在是从外网访问，说明反向代理没有把真实 IP 传过来，封禁不会生效。请让它转发 X-Forwarded-For。'),
+      guard.untrusted_proxy && h('p', { className: 'error' }, `请求经过了一个不受信任的反向代理。如果 ${guard.me} 是你的反代，请把它加入 FB_TRUSTED_PROXIES，否则别人输错密码会把它封掉。`),
+      guard.bans.length ? h('ul', { className: 'cards' }, guard.bans.map((b) => h('li', {},
+        h('div', {}, b.ip, h('small', {}, `${date(b.created)} 封禁，${date(b.until)} 自动解除`)),
+        h('button', { onclick: () => attempt(async () => { await api('DELETE', '/api/bans' + query({ ip: b.ip })); toast(`已解除 ${b.ip}`); await settings(); }) }, '解除封禁'))))
+        : h('p', { className: 'soft' }, '目前没有被封禁的 IP。')],
     h('h2', {}, '修改密码'),
     h('form', { className: 'form narrow', onsubmit: change },
       h('input', { hidden: true, autocomplete: 'username', value: user.name }),
       secretField(),
       field('新密码（至少 8 位）', { name: 'fresh', type: 'password', required: true, minLength: 8, autocomplete: 'new-password' }),
       error, h('div', {}, h('button', {}, '修改密码'))));
+  showIndex(st);
 }
 
 // ---- 入口 ----
@@ -654,10 +671,16 @@ async function route() {
     frame(h('div', { className: 'empty' }, h('p', {}, e.message), !(share && e.status === 404 && here() === '/') && h('a', { href: '#/' }, h('button', {}, '回到根目录'))));
   }
 }
+/** 重新打开网页后，接着显示还没跑完的任务。 */
+async function resume() {
+  const all = await api('GET', '/api/jobs').catch(() => []);
+  all.filter((j) => !j.finished && !watching.has(j.id)).forEach(track);
+}
 async function start() {
   if (share) return route();
   try {
     user = await api('GET', '/api/me');
+    resume();
   } catch (e) {
     return e.status === 401 ? login() : app.replaceChildren(h('p', { className: 'empty' }, e.message));
   }

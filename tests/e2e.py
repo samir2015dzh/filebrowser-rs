@@ -192,6 +192,26 @@ try:
     eq(subprocess.run([BIN, "2fa-off", "老板"], env=ENV, capture_output=True).returncode, 0)
     eq(Client()("POST", "/api/login", who)[1]["totp"], False)
 
+    # IP 封禁：经过反代时封真实 IP，不封反代
+    def guess(ip, name, pw="bad"):
+        return Client()("POST", "/api/login", {"name": name, "password": pw}, headers={"X-Forwarded-For": ip})[0]
+    eq([guess("1.1.1.1, 8.8.8.8", f"u{i // 4}") for i in range(11)], [401] * 10 + [403])
+    eq(guess("8.8.8.8", "老板", "password4"), 403)
+    eq(guess("8.8.4.4", "老板", "password4"), 200); eq(guess("1.1.1.1", "老板", "password4"), 200)
+    eq([guess("192.168.1.5", f"v{i // 4}") for i in range(24)], [401] * 24)
+    eq(Client()("POST", "/api/login", who)[0], 200)
+    eq(m("POST", "/api/login", who)[0], 200)
+    b.cookies = {}; eq(b("GET", "/api/bans")[0], 401)
+    v = m("GET", "/api/bans", headers={"X-Forwarded-For": "9.9.9.9"})[1]
+    eq(([x["ip"] for x in v["bans"]], v["me"], v["private"], m("GET", "/api/bans")[1]["private"]), (["8.8.8.8"], "9.9.9.9", False, True))
+    eq(m("GET", "/api/me", headers={"X-Forwarded-For": "8.8.8.8"})[0], 200)  # 已登录的不受影响
+    eq(m("DELETE", "/api/bans", ip="8.8.8.8")[0], 200); eq(guess("8.8.8.8", "老板", "password4"), 200)
+    lock = m("POST", "/api/shares", {"path": "/新", "password": "sharepass"})[1]["token"]
+    eq([Client()("POST", f"/api/public/{lock}/auth", {"password": "bad"}, headers={"X-Forwarded-For": "7.7.7.7"})[0] for _ in range(6)], [401] * 5 + [429])
+    eq([guess("7.7.7.7", f"w{i // 4}") for i in range(6)], [401] * 5 + [403])
+    eq(subprocess.run([BIN, "unban", "all"], env=ENV, capture_output=True, text=True).stdout.strip(), "已解除 1 个封禁")
+    eq(guess("7.7.7.7", "老板", "password4"), 200)
+
     # 重启后不会重新创建 admin
     srv.kill(); srv.wait(); srv = subprocess.Popen([BIN], env=ENV, stderr=subprocess.DEVNULL); wait(up)
     eq(Client()("POST", "/api/login", {"name": "admin", "password": "password1"})[0], 401)

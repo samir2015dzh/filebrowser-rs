@@ -178,6 +178,7 @@ pub async fn receive(fs: &Fs, path: PathBuf, conflict: Conflict, mtime: Option<i
     }
     let tmp = part_name();
     let mut sink = Sink { file: fsops::create_in(&dir, &tmp)?, pos: 0, behind: WriteBehind::default() };
+    fsops::adopt(&dir, &tmp);
     let mut part = Part { dir, name: Some(tmp.clone()) };
 
     let mut stream = body.into_data_stream();

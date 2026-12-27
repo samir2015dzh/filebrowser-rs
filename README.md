@@ -16,6 +16,9 @@ docker logs filebrowser-rs     # 首次启动会打印随机生成的管理员�
 ```
 
 打开 `http://服务器:8080`。公网访问请放在 HTTPS 反向代理后面，并转发 `X-Forwarded-Proto`；
+反代还要转发 `X-Forwarded-For`，否则认不出攻击者的真实 IP，封禁不会生效。设置页会显示「你当前的 IP」，从外网打开时应该是你的公网 IP。
+反代在公网服务器上、或前面还有 CDN 时，把它们的地址填进 `FB_TRUSTED_PROXIES`。
+
 nginx 还要设置 `client_max_body_size 0` 和 `proxy_request_buffering off`，否则大文件传不上去。
 
 | 环境变量 | 默认值 | 说明 |
@@ -25,11 +28,16 @@ nginx 还要设置 `client_max_body_size 0` 和 `proxy_request_buffering off`，
 | `FB_LISTEN` | `0.0.0.0:8080` | 监听地址 |
 | `FB_ADMIN_USER` / `FB_ADMIN_PASSWORD` | `admin` / 随机 | 只在首次启动时使用 |
 | `FB_SCAN_MINUTES` | `60` | 定时检查目录变化的间隔，`0` 为关闭 |
-| `FB_EXCLUDE` | `@eaDir,#recycle,…` | 不索引的名称，逗号分隔 |
+| `FB_EXCLUDE` | `@eaDir,#recycle,…` | 不索引的名称，或以 `/` 开头的路径（如 `/网盘/挂载点`），逗号分隔；设置后会替换默认值 |
+| `FB_BAN_TRIES` / `FB_BAN_HOURS` | `10` / `24` | 同一 IP 输错多少次后封禁、封多久；`0` 次为关闭 |
+| `FB_TRUSTED_PROXIES` | 空 | 反向代理的公网地址或网段，逗号分隔；内网地址始终信任 |
 
 忘记密码：`docker exec filebrowser-rs /filebrowser-rs passwd 用户名`。
 
 手机丢失、收不到验证码：`docker exec filebrowser-rs /filebrowser-rs 2fa-off 用户名`，或让另一个管理员在设置里关闭。
+
+误封了自己：在已登录的设备上到设置里解除，或运行 `docker exec filebrowser-rs /filebrowser-rs unban all`。
+内网地址从不封禁，所以反代本身不会被封。
 
 不想用 `admin` 这个名字：登录后在设置里直接修改用户名。也可以新建一个管理员，用它登录后删除 `admin`；
 重启不会再次创建 `admin`。

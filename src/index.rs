@@ -5,7 +5,7 @@
 //! re-reads it only if its mtime changed.
 
 use crate::cache;
-use crate::fsops::{Fs, PART_PREFIX, readable, remove_orphan};
+use crate::fsops::{Fs, PART_PREFIX, display, readable, remove_orphan};
 use rustix::fs::{AtFlags, FileType};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -54,7 +54,12 @@ pub struct Status {
     /// Directories read (not just checked) by the last scan.
     pub last_read: usize,
     pub errors: usize,
+    /// The directory being looked at, so that a scan stuck on a slow mount can be traced.
+    pub at: Option<String>,
 }
+
+/// Longer than this for one directory is worth a line in the log.
+const SLOW: Duration = Duration::from_secs(5);
 
 enum Cmd {
     Scan,
@@ -64,6 +69,7 @@ enum Cmd {
 pub struct Index {
     tree: RwLock<Tree>,
     status: Mutex<Status>,
+    at: Mutex<PathBuf>,
     queued: AtomicBool,
     tx: Sender<Cmd>,
     started: i64,
@@ -187,7 +193,10 @@ struct Listing {
     parts: Vec<String>,
 }
 
-fn read_names(dir: &cap_std::fs::Dir, exclude: &HashSet<String>) -> io::Result<Listing> {
+/// `exclude` holds names, and paths that start with '/'.
+fn read_names(dir: &cap_std::fs::Dir, path: &Path, exclude: &HashSet<String>) -> io::Result<Listing> {
+    let paths = exclude.iter().any(|e| e.starts_with('/'));
+    let excluded = |name: &str| exclude.contains(name) || paths && exclude.contains(&display(&crate::fsops::join(path, name.as_ref())));
     let mut files = String::new();
     let mut dirs = Vec::new();
     let mut parts = Vec::new();
@@ -199,7 +208,7 @@ fn read_names(dir: &cap_std::fs::Dir, exclude: &HashSet<String>) -> io::Result<L
             parts.push(name.to_owned());
             continue;
         }
-        if name == "." || name == ".." || exclude.contains(name) {
+        if name == "." || name == ".." || excluded(name) {
             continue;
         }
         let mut kind = e.file_type();
@@ -236,6 +245,7 @@ impl Index {
         let me = Arc::new(Self {
             tree: RwLock::new(tree),
             status: Mutex::new(status),
+            at: Default::default(),
             queued: AtomicBool::new(false),
             tx,
             started: crate::auth::now(),
@@ -262,7 +272,9 @@ impl Index {
     }
 
     pub fn status(&self) -> Status {
-        self.status.lock().unwrap().clone()
+        let mut s = self.status.lock().unwrap().clone();
+        s.at = s.scanning.then(|| display(&self.at.lock().unwrap()));
+        s
     }
 
     fn run(&self, fs: &Fs, exclude: &HashSet<String>, rx: Receiver<Cmd>, every: Option<Duration>, file: &Path, key: &str) {
@@ -313,6 +325,7 @@ impl Index {
                 last_scan_ms: ms,
                 last_read: read,
                 errors,
+                at: None,
             };
             eprintln!("index: {files} files, {dirs} dirs, read {read} dirs, {errors} errors, {ms} ms");
             next = every.map(|e| Instant::now() + e);
@@ -322,7 +335,7 @@ impl Index {
     /// Brings `start` up to date. A full walk also checks everything below it; otherwise only
     /// directories that are new to the index are followed.
     fn walk(&self, fs: &Fs, exclude: &HashSet<String>, start: u32, full: bool) -> (usize, usize) {
-        let (mut read, mut errors) = (0, 0);
+        let (mut read, mut errors, mut slow) = (0, 0, 0);
         let mut stack = vec![start];
         while let Some(id) = stack.pop() {
             let (path, known) = {
@@ -330,6 +343,8 @@ impl Index {
                 let (Some(p), Some(n)) = (t.path(id), t.get(id)) else { continue };
                 (p, n.mtime)
             };
+            self.at.lock().unwrap().clone_from(&path);
+            let begun = Instant::now();
             let listed = (|| {
                 let dir = fs.dir(&path)?;
                 let st = rustix::fs::fstat(&dir)?;
@@ -339,13 +354,18 @@ impl Index {
                 }
                 // A change in the same clock tick as this read would not move mtime again.
                 let mut settled = now_ns() - mtime > 2_000_000_000;
-                let list = read_names(&dir, exclude)?;
+                let list = read_names(&dir, &path, exclude)?;
                 for p in &list.parts {
                     // Look again next time in case this process dies before finishing it.
                     settled &= remove_orphan(&dir, p.as_ref(), self.started);
                 }
                 Ok::<_, io::Error>(Some((if settled { mtime } else { UNREAD }, list)))
             })();
+            if begun.elapsed() > SLOW && slow < 5 {
+                slow += 1;
+                let s = begun.elapsed().as_secs();
+                eprintln!("index: {} took {s} s; add it to FB_EXCLUDE if it does not need to be searchable", display(&path));
+            }
             match listed {
                 Ok(None) => stack.extend(self.tree.read().unwrap().get(id).into_iter().flat_map(|n| n.dirs.iter())),
                 Ok(Some((mtime, l))) => {
@@ -363,7 +383,7 @@ impl Index {
                     if e.kind() != io::ErrorKind::NotFound {
                         errors += 1;
                         if errors <= 5 {
-                            eprintln!("index: cannot read {}: {e}", path.display());
+                            eprintln!("index: cannot read {}: {e}", display(&path));
                         }
                     } else if !full && id != ROOT {
                         let parent = self.tree.read().unwrap().get(id).map(|n| n.parent);
@@ -415,7 +435,7 @@ impl Index {
             let Some(n) = tree.get(id) else { continue };
             let mut dir: Option<String> = None;
             let mut hit = |name: &str, is_dir: bool| {
-                let dir = dir.get_or_insert_with(|| crate::fsops::display(&tree.path(id).unwrap_or_default()));
+                let dir = dir.get_or_insert_with(|| display(&tree.path(id).unwrap_or_default()));
                 hits.push(Hit { dir: dir.clone(), name: name.into(), is_dir });
                 hits.len() > limit
             };
@@ -496,16 +516,24 @@ mod tests {
         sfs::create_dir_all(r.join("@eaDir/junk")).unwrap();
         sfs::write(r.join("剧集 Alpha/Season 1/S01E02 Ünï.mkv"), "").unwrap();
         sfs::write(r.join("top.txt"), "").unwrap();
+        // Excluded by path, so the same name elsewhere is not.
+        sfs::create_dir_all(r.join("cloud/slow/hidden")).unwrap();
+        sfs::create_dir_all(r.join("slow")).unwrap();
         let snap = t.path().join("i.bin");
-        let start = || Index::start(Fs::open(&r).unwrap(), &r, snap.clone(), vec!["@eaDir".into()], None);
+        let start = || Index::start(Fs::open(&r).unwrap(), &r, snap.clone(), vec!["@eaDir".into(), "/cloud/slow".into()], None);
         let ix = start();
         until(&ix, idle);
         assert_eq!(names(&ix, "alpha s01e02"), ["/剧集 Alpha/Season 1|S01E02 Ünï.mkv"]);
         assert_eq!(names(&ix, "ÜNÏ").len(), 1);
         assert_eq!(names(&ix, "alpha"), ["/|剧集 Alpha"], "children of a match are not all listed");
         assert_eq!(names(&ix, "TOP"), ["/|top.txt"]);
-        assert!(names(&ix, "junk").is_empty() && names(&ix, " ").is_empty());
-        assert_eq!((ix.status().files, ix.status().dirs), (2, 2));
+        assert!(
+            names(&ix, "junk").is_empty()
+                && names(&ix, "hidden").is_empty()
+                && names(&ix, "slow") == ["/|slow"]
+                && names(&ix, " ").is_empty()
+        );
+        assert_eq!((ix.status().files, ix.status().dirs), (2, 4));
 
         sfs::create_dir_all(r.join("new/deep")).unwrap();
         sfs::write(r.join("new/deep/fresh.bin"), "").unwrap();

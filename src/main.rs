@@ -4,6 +4,7 @@ mod cache;
 mod db;
 mod error;
 mod fsops;
+mod guard;
 mod index;
 mod jobs;
 mod totp;
@@ -23,6 +24,7 @@ const HELP: &str = "\
   filebrowser-rs                启动服务
   filebrowser-rs passwd <用户>  重置密码（读取 FB_PASSWORD，未设置则随机生成并打印）
   filebrowser-rs 2fa-off <用户> 关闭两步验证（手机丢失时用）
+  filebrowser-rs unban <IP|all> 解除登录封禁
   filebrowser-rs health         健康检查（供 Docker 使用）
 
 环境变量：
@@ -32,7 +34,10 @@ const HELP: &str = "\
   FB_ADMIN_USER      首次启动创建的管理员，默认 admin
   FB_ADMIN_PASSWORD  首次启动的管理员密码，未设置则随机生成并打印到日志
   FB_SCAN_MINUTES    定时检查目录变化的间隔，默认 60，0 为关闭
-  FB_EXCLUDE         不索引的名称，逗号分隔，默认 @eaDir,#recycle,#snapshot,$RECYCLE.BIN,lost+found";
+  FB_BAN_TRIES       同一 IP 输错多少次后封禁，默认 10，0 为关闭
+  FB_BAN_HOURS       封禁时长（小时），默认 24
+  FB_TRUSTED_PROXIES 反向代理的公网地址或网段，逗号分隔；内网地址始终信任
+  FB_EXCLUDE         不索引的名称，或以 / 开头的路径，逗号分隔，默认 @eaDir,#recycle,#snapshot,$RECYCLE.BIN,lost+found";
 
 fn env(key: &str, default: &str) -> String {
     std::env::var(key).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| default.into())
@@ -68,6 +73,7 @@ fn main() {
         [] => serve(),
         ["passwd", user] => passwd(user),
         ["2fa-off", user] => totp_off(user),
+        ["unban", ip] => unban(ip),
         ["health"] => health(),
         _ => {
             println!("{HELP}");
@@ -99,6 +105,13 @@ fn totp_off(name: &str) -> Fallible<()> {
     Ok(())
 }
 
+fn unban(ip: &str) -> Fallible<()> {
+    let (_, db) = open_db()?;
+    let n = db.unban((ip != "all").then_some(ip)).map_err(|e| e.1)?;
+    println!("已解除 {n} 个封禁");
+    Ok(())
+}
+
 fn health() -> Fallible<()> {
     let port = listen()?.port();
     let mut s = std::net::TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_secs(3))?;
@@ -119,6 +132,10 @@ fn serve() -> Fallible<()> {
     let fs = fsops::Fs::open(&root).map_err(|e| format!("无法打开 FB_ROOT {}：{e}", root.display()))?;
     let addr = listen()?;
     let minutes: u64 = env("FB_SCAN_MINUTES", "60").parse().map_err(|_| "FB_SCAN_MINUTES 必须是整数")?;
+    let tries = env("FB_BAN_TRIES", "10").parse().map_err(|_| "FB_BAN_TRIES 必须是整数")?;
+    let hours =
+        env("FB_BAN_HOURS", "24").parse().ok().filter(|h| (1..=87600).contains(h)).ok_or("FB_BAN_HOURS 必须是 1 到 87600 的整数")?;
+    let guard = guard::Guard::new(&env("FB_TRUSTED_PROXIES", ""), tries, hours).map_err(|e| format!("FB_TRUSTED_PROXIES {e}"))?;
     let exclude = env("FB_EXCLUDE", "@eaDir,#recycle,#snapshot,$RECYCLE.BIN,lost+found");
     let exclude = exclude.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect();
 
@@ -132,7 +149,7 @@ fn serve() -> Fallible<()> {
     let secret = db.secret().map_err(|e| e.1)?;
     let every = (minutes > 0).then(|| Duration::from_secs(minutes * 60));
     let index = index::Index::start(fs.clone(), &root, data.join("index.bin"), exclude, every);
-    let app = Arc::new(api::App { fs, db, index, jobs: jobs::Jobs::new(), throttle: Default::default(), secret });
+    let app = Arc::new(api::App { fs, db, index, jobs: jobs::Jobs::new(), throttle: Default::default(), guard, secret });
 
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

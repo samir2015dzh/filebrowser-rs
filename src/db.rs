@@ -28,6 +28,13 @@ pub struct Share {
     pub created: i64,
 }
 
+#[derive(Serialize)]
+pub struct Ban {
+    pub ip: String,
+    pub created: i64,
+    pub until: i64,
+}
+
 fn share(r: &Row) -> rusqlite::Result<Share> {
     let hash: Option<String> = r.get(2)?;
     Ok(Share {
@@ -65,7 +72,8 @@ impl Db {
              CREATE TABLE IF NOT EXISTS shares(
                token TEXT PRIMARY KEY, path TEXT NOT NULL, hash TEXT, expires INTEGER,
                upload INTEGER NOT NULL, created INTEGER NOT NULL);
-             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS bans(ip TEXT PRIMARY KEY, created INTEGER NOT NULL, until INTEGER NOT NULL);",
         )?;
         // Added after 0.1.0. `totp_step` is the last step a code was accepted for, so that none works twice.
         for (name, kind) in [("totp", "TEXT"), ("totp_step", "INTEGER NOT NULL DEFAULT 0")] {
@@ -172,6 +180,29 @@ impl Db {
         Ok(())
     }
 
+    pub fn ban(&self, ip: &str, until: i64) -> Result<()> {
+        let c = self.c();
+        c.execute("DELETE FROM bans WHERE until <= ?1", [now()])?;
+        c.execute("INSERT OR REPLACE INTO bans VALUES(?1, ?2, ?3)", params![ip, now(), until])?;
+        Ok(())
+    }
+
+    /// When the ban on `ip` ends, if there is one.
+    pub fn banned(&self, ip: &str) -> Result<Option<i64>> {
+        Ok(self.c().query_row("SELECT until FROM bans WHERE ip = ?1 AND until > ?2", params![ip, now()], |r| r.get(0)).optional()?)
+    }
+
+    pub fn bans(&self) -> Result<Vec<Ban>> {
+        let c = self.c();
+        let mut q = c.prepare("SELECT ip, created, until FROM bans WHERE until > ?1 ORDER BY created DESC LIMIT 500")?;
+        Ok(q.query_map([now()], |r| Ok(Ban { ip: r.get(0)?, created: r.get(1)?, until: r.get(2)? }))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Lifts one ban, or all. Returns how many there were.
+    pub fn unban(&self, ip: Option<&str>) -> Result<usize> {
+        Ok(self.c().execute("DELETE FROM bans WHERE ?1 IS NULL OR ip = ?1", [ip])?)
+    }
+
     pub fn shares(&self) -> Result<Vec<Share>> {
         let c = self.c();
         let mut q = c.prepare(&format!("{SHARE} ORDER BY created DESC"))?;
@@ -247,6 +278,20 @@ mod tests {
         d.add_user("b", "h", true).unwrap();
         assert!(d.delete_user(id).unwrap());
         assert!(d.session("s2").unwrap().is_none());
+    }
+
+    #[test]
+    fn bans_expire_and_lift() {
+        let d = Db::open(Path::new(":memory:")).unwrap();
+        d.ban("1.1.1.1", now() + 9).unwrap();
+        d.ban("2.2.2.2", now() + 9).unwrap();
+        d.ban("3.3.3.3", now() - 1).unwrap();
+        assert!(d.banned("1.1.1.1").unwrap().is_some() && d.banned("3.3.3.3").unwrap().is_none());
+        assert_eq!(d.unban(Some("1.1.1.1")).unwrap(), 1);
+        assert!(d.banned("1.1.1.1").unwrap().is_none());
+        assert_eq!(d.bans().unwrap().len(), 1);
+        d.unban(None).unwrap();
+        assert!(d.bans().unwrap().is_empty());
     }
 
     #[test]
