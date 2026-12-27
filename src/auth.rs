@@ -92,26 +92,28 @@ pub fn set_cookie(headers: &HeaderMap, name: &str, value: &str, max_age: i64) ->
     format!("{name}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{}", if https { "; Secure" } else { "" })
 }
 
-/// Slows down password guessing: after 5 failures a key is locked for a minute.
+/// Slows down guessing: after 5 failures a key is locked for a while.
 #[derive(Default)]
 pub struct Throttle(Mutex<HashMap<String, (u32, Instant)>>);
 
 const TRIES: u32 = 5;
-const LOCK: Duration = Duration::from_secs(60);
+pub const PASSWORD_LOCK: Duration = Duration::from_secs(60);
+/// Codes are short, so guessing them has to be slower.
+pub const CODE_LOCK: Duration = Duration::from_secs(15 * 60);
 
 impl Throttle {
-    /// Counts an attempt before the password is checked, so parallel guesses cannot slip through.
-    pub fn attempt(&self, key: &str) -> Result<()> {
+    /// Counts an attempt before the secret is checked, so parallel guesses cannot slip through.
+    pub fn attempt(&self, key: &str, lock: Duration) -> Result<()> {
         let mut m = self.0.lock().unwrap();
         if m.len() > 1000 {
-            m.retain(|_, (_, t)| t.elapsed() < LOCK);
+            m.retain(|_, (_, t)| t.elapsed() < CODE_LOCK);
         }
         let e = m.entry(key.into()).or_insert((0, Instant::now()));
-        if e.1.elapsed() >= LOCK {
+        if e.1.elapsed() >= lock {
             *e = (0, Instant::now());
         }
         if e.0 >= TRIES {
-            return Err(Error(StatusCode::TOO_MANY_REQUESTS, "尝试次数过多，请一分钟后再试".into()));
+            return Err(Error(StatusCode::TOO_MANY_REQUESTS, format!("尝试次数过多，请 {} 分钟后再试", lock.as_secs() / 60)));
         }
         *e = (e.0 + 1, Instant::now());
         Ok(())
@@ -138,10 +140,10 @@ mod tests {
     #[test]
     fn throttle_locks_and_clears() {
         let t = Throttle::default();
-        (0..TRIES).for_each(|_| t.attempt("a").unwrap());
-        assert!(t.attempt("a").is_err());
-        assert!(t.attempt("b").is_ok());
+        (0..TRIES).for_each(|_| t.attempt("a", PASSWORD_LOCK).unwrap());
+        assert!(t.attempt("a", PASSWORD_LOCK).is_err());
+        assert!(t.attempt("b", PASSWORD_LOCK).is_ok());
         t.clear("a");
-        assert!(t.attempt("a").is_ok());
+        assert!(t.attempt("a", PASSWORD_LOCK).is_ok());
     }
 }

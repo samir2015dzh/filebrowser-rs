@@ -3,7 +3,7 @@
 给大媒体库用的网页文件管理器，尽量不占内存。Rust 单文件程序，前端内嵌，没有构建步骤。
 
 功能：浏览、上传（含文件夹、拖放）、下载（断点续传、多选打包 zip）、复制、移动、重命名、删除、
-按文件名搜索、分享链接（密码、有效期、允许上传）、多账号登录。
+按文件名搜索、分享链接（密码、有效期、允许上传）、多账号登录、两步验证（TOTP）。
 
 不做：缩略图、在线播放、转码、WebDAV、按用户限制目录、文件夹总大小。
 
@@ -27,7 +27,12 @@ nginx 还要设置 `client_max_body_size 0` 和 `proxy_request_buffering off`，
 | `FB_SCAN_MINUTES` | `60` | 定时检查目录变化的间隔，`0` 为关闭 |
 | `FB_EXCLUDE` | `@eaDir,#recycle,…` | 不索引的名称，逗号分隔 |
 
-忘记密码：`docker exec filebrowser-rs /filebrowser-rs passwd admin`。
+忘记密码：`docker exec filebrowser-rs /filebrowser-rs passwd 用户名`。
+
+手机丢失、收不到验证码：`docker exec filebrowser-rs /filebrowser-rs 2fa-off 用户名`，或让另一个管理员在设置里关闭。
+
+不想用 `admin` 这个名字：登录后在设置里直接修改用户名。也可以新建一个管理员，用它登录后删除 `admin`；
+重启不会再次创建 `admin`。
 
 ## 为什么省内存
 

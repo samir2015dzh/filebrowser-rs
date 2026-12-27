@@ -1,5 +1,5 @@
 """端到端测试：python3 tests/e2e.py <二进制路径>。只用标准库。"""
-import http.client, io, json, os, socket, subprocess, sys, tempfile, time, urllib.parse, zipfile
+import base64, hashlib, hmac, http.client, io, json, os, socket, subprocess, sys, tempfile, time, urllib.parse, zipfile
 
 BIN = os.path.abspath(sys.argv[1])
 tmp = tempfile.TemporaryDirectory()
@@ -146,6 +146,56 @@ try:
     codes = [Client()("POST", "/api/login", {"name": "bob", "password": "bad"})[0] for _ in range(6)]
     eq(codes[-1], 429); eq(a("GET", "/api/me")[0], 200)
     eq(a("POST", "/api/logout")[0], 200); eq(a("GET", "/api/me")[0], 401)
+
+    # 换掉初始管理员
+    a = Client(); eq(a("POST", "/api/login", {"name": "admin", "password": "password1"})[0], 200)
+    ids = lambda c: {u["name"]: u["id"] for u in c("GET", "/api/users")[1]}
+    eq(a("DELETE", "/api/users", id=ids(a)["admin"])[0], 400)
+    eq(a("POST", "/api/users", {"name": "boss", "password": "password4"})[0], 200)
+    m = Client(); eq(m("POST", "/api/login", {"name": "boss", "password": "password4"})[1]["admin"], False)
+    eq(m("POST", "/api/users/edit", {"id": 1, "admin": False})[0], 403)
+    eq(a("POST", "/api/users/edit", {"id": ids(a)["boss"], "admin": True})[0], 200)
+    eq(m("DELETE", "/api/users", id=ids(m)["admin"])[0], 200)
+    eq((a("GET", "/api/me")[0], "admin" in ids(m)), (401, False))
+    eq(m("POST", "/api/name", {"name": "bob"})[0], 409); eq(m("POST", "/api/name", {"name": " "})[0], 400)
+    eq(m("POST", "/api/name", {"name": "老板"})[0], 200); eq(m("GET", "/api/me")[1]["name"], "老板")
+
+    # 两步验证；验证码由这里独立计算
+    def code(secret, shift=0):
+        d = hmac.new(base64.b32decode(secret), int(time.time() // 30 + shift).to_bytes(8, "big"), hashlib.sha1).digest()
+        o = d[19] & 15
+        return f"{(int.from_bytes(d[o:o + 4], 'big') & 0x7fffffff) % 10**6:06}"
+    who = {"name": "老板", "password": "password4"}
+    other = Client(); eq(other("POST", "/api/login", who)[0], 200)
+    new = m("POST", "/api/2fa/new")[1]; s = new["secret"]
+    assert s in new["uri"] and new["qr"]["path"]
+    eq(m("GET", "/api/me")[1]["totp"], False)
+    eq(m("POST", "/api/2fa", {"secret": s, "password": "bad", "code": code(s)})[0], 400)
+    eq(m("POST", "/api/2fa", {"secret": s, "password": "password4", "code": code(s, 9)})[0], 400)
+    eq(m("POST", "/api/2fa", {"secret": "x", "password": "password4", "code": "000000"})[0], 400)
+    if time.time() % 30 > 27: time.sleep(3.1)  # 上一个验证码快要过期
+    eq(m("POST", "/api/2fa", {"secret": s, "password": "password4", "code": code(s, -1)})[0], 200)
+    eq((m("GET", "/api/me")[1]["totp"], other("GET", "/api/me")[0]), (True, 401))
+    n = Client(); eq(n("POST", "/api/login", who), (200, {"need_code": True})); eq((n.cookies, n("GET", "/api/me")[0]), ({}, 401))
+    eq(n("POST", "/api/login", dict(who, password="bad", code=code(s)))[0], 401)
+    used = code(s)
+    eq(n("POST", "/api/login", dict(who, code=used))[0], 200); eq(n("GET", "/api/me")[0], 200)
+    eq(Client()("POST", "/api/login", dict(who, code=used))[0], 400)  # 同一个验证码只能用一次
+    eq(m("POST", "/api/users/edit", {"id": ids(m)["老板"], "totp_off": True})[0], 400)
+    eq(m("DELETE", "/api/2fa", {"password": "password4", "code": code(s, 9)})[0], 400)
+    eq(m("DELETE", "/api/2fa", {"password": "password4", "code": code(s)})[0], 200)
+    eq(Client()("POST", "/api/login", who)[1]["name"], "老板")
+    s = m("POST", "/api/2fa/new")[1]["secret"]
+    eq(m("POST", "/api/2fa", {"secret": s, "password": "password4", "code": code(s)})[0], 200)
+    codes = [Client()("POST", "/api/login", dict(who, code=code(s, 9)))[0] for _ in range(6)]
+    eq(codes, [400] * 5 + [429])
+    eq(subprocess.run([BIN, "2fa-off", "老板"], env=ENV, capture_output=True).returncode, 0)
+    eq(Client()("POST", "/api/login", who)[1]["totp"], False)
+
+    # 重启后不会重新创建 admin
+    srv.kill(); srv.wait(); srv = subprocess.Popen([BIN], env=ENV, stderr=subprocess.DEVNULL); wait(up)
+    eq(Client()("POST", "/api/login", {"name": "admin", "password": "password1"})[0], 401)
+    eq(m("POST", "/api/login", who)[0], 200); eq(sorted(ids(m)), ["bob", "老板"])
 
     # 静态页
     st, page = anon("GET", "/s/abc", raw=True); eq(st, 200); assert b"app.js" in page and "default-src 'self'" in anon.headers["Content-Security-Policy"]

@@ -120,6 +120,7 @@ function dialog(title, fields, buttons, submit = (v) => v) {
   });
 }
 const field = (text, props) => h('label', {}, text, h('input', props));
+const codeField = (props) => field('验证码', { name: 'code', required: true, inputMode: 'numeric', autocomplete: 'one-time-code', maxLength: 7, placeholder: '验证器 App 里的 6 位数字', ...props });
 const check = (text, props) => h('label', { className: 'check' }, h('input', { type: 'checkbox', ...props }), text);
 
 // ---- 状态 ----
@@ -146,9 +147,19 @@ function login(message = '') {
     error.textContent = '';
     try {
       if (share) await api('POST', base + '/auth', { password: f.password.value });
-      else user = await api('POST', '/api/login', { name: f.username.value, password: f.password.value });
+      else {
+        const r = await api('POST', '/api/login', { name: f.username.value, password: f.password.value, code: f.code?.value ?? '' });
+        if (r.need_code) {
+          if (!f.code) error.before(codeField());
+          return f.code.focus();
+        }
+        user = r;
+      }
       route();
-    } catch (x) { error.textContent = x.message; }
+    } catch (x) {
+      error.textContent = x.message;
+      f.code?.select();
+    }
   };
   app.replaceChildren(h('div', { className: 'center' }, h('form', { className: 'form', onsubmit: submit },
     h('img', { src: '/icon.svg', alt: '' }),
@@ -531,6 +542,40 @@ async function shares() {
 }
 
 // ---- 设置 ----
+const secretField = () => field('当前密码', { name: 'old', type: 'password', required: true, autocomplete: 'current-password' });
+async function refreshUser() {
+  user = await api('GET', '/api/me');
+  await settings();
+}
+async function enable2fa() {
+  const { secret, uri, qr } = await api('POST', '/api/2fa/new');
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', `0 0 ${qr.size} ${qr.size}`);
+  svg.setAttribute('class', 'qr');
+  svg.setAttribute('role', 'img');
+  svg.setAttribute('aria-label', '两步验证二维码');
+  const path = document.createElementNS(svg.namespaceURI, 'path');
+  path.setAttribute('d', qr.path);
+  svg.append(path);
+  const done = await dialog('开启两步验证', [
+    h('p', {}, '用验证器 App 扫码，再填入它显示的 6 位数字。在手机上可以直接', h('a', { className: 'link', href: uri }, '在验证器里打开'), '。'),
+    svg,
+    h('p', { className: 'soft' }, '不能扫码时手动输入密钥：', h('code', {}, secret.match(/.{4}/g).join(' '))),
+    secretField(), codeField()], [['开启', 'ok']],
+  (_, f) => api('POST', '/api/2fa', { secret, password: f.old.value, code: f.code.value }));
+  if (done) { toast('两步验证已开启，其他设备需要重新登录'); await refreshUser(); }
+}
+async function disable2fa() {
+  const done = await dialog('关闭两步验证', [secretField(), codeField()], [['关闭两步验证', 'ok', 'bad']],
+    (_, f) => api('DELETE', '/api/2fa', { password: f.old.value, code: f.code.value }));
+  if (done) { toast('两步验证已关闭'); await refreshUser(); }
+}
+async function changeName() {
+  const done = await dialog('修改用户名', field('新用户名', { name: 'username', value: user.name, required: true, maxLength: 64, autocomplete: 'off', autocapitalize: 'off' }),
+    [['保存', 'ok']], (_, f) => api('POST', '/api/name', { name: f.username.value }));
+  if (done) { toast('用户名已修改，下次用新名称登录'); await refreshUser(); }
+}
+
 async function settings() {
   const [st, list] = await Promise.all([api('GET', '/api/status'), user.admin ? api('GET', '/api/users') : []]);
   document.title = '设置';
@@ -557,24 +602,41 @@ async function settings() {
     if (await dialog(`删除账号「${u.name}」？`, h('p', {}, '文件不受影响，该账号会立即退出登录。'), [['删除', 'yes', 'bad']]))
       attempt(async () => { await api('DELETE', '/api/users' + query({ id: u.id })); settings(); });
   };
+  const edit = async (u, title, text, button, body) => {
+    if (await dialog(title, h('p', {}, text), [button]))
+      attempt(async () => { await api('POST', '/api/users/edit', { id: u.id, ...body }); await settings(); });
+  };
+  const others = (u) => [
+    h('button', { onclick: () => (u.admin
+      ? edit(u, `取消「${u.name}」的管理员？`, '该账号仍能读写全部文件，但不能再管理账号。', ['取消管理员', 'yes'], { admin: false })
+      : edit(u, `把「${u.name}」设为管理员？`, '管理员可以添加、修改和删除账号，包括你的账号。', ['设为管理员', 'yes'], { admin: true })) },
+    u.admin ? '取消管理员' : '设为管理员'),
+    u.totp && h('button', { onclick: () => edit(u, `关闭「${u.name}」的两步验证？`, '对方手机丢失时使用。之后只凭密码就能登录，该账号会立即退出登录。', ['关闭两步验证', 'yes', 'bad'], { totp_off: true }) }, '关闭两步验证'),
+    h('button', { className: 'bad', onclick: () => del(u) }, '删除')];
   frame(h('h1', {}, '设置'),
     h('h2', {}, '搜索索引'),
     h('p', {}, `${st.files.toLocaleString()} 个文件，${st.dirs.toLocaleString()} 个文件夹。`,
       st.scanning ? '正在检查变化…' : st.last_scan ? `上次检查：${date(st.last_scan)}，用时 ${(st.last_scan_ms / 1000).toFixed(1)} 秒，更新了 ${st.last_read} 个文件夹。` : ''),
     st.errors > 0 && h('p', { className: 'error' }, `有 ${st.errors} 个文件夹读取失败，详见日志。`),
     h('button', { disabled: st.scanning, onclick: () => attempt(async () => { await api('POST', '/api/rescan'); setTimeout(() => location.hash === '#!settings' && attempt(settings), 1500); }) }, '立即检查'),
-    user.admin && [h('h2', {}, '账号'), h('ul', { className: 'cards' }, list.map((u) => h('li', {},
-      h('div', {}, u.name, h('small', {}, u.admin ? '管理员' : '普通账号')),
-      u.id !== user.id && h('button', { className: 'bad', onclick: () => del(u) }, '删除')))),
-    h('p', {}, h('button', { onclick: add }, '添加账号'))],
+    h('h2', {}, '我的账号'),
+    h('ul', { className: 'cards' },
+      h('li', {}, h('div', {}, user.name, h('small', {}, user.admin ? '管理员' : '普通账号')),
+        h('button', { onclick: () => attempt(changeName) }, '修改用户名'),
+        h('button', { onclick: () => attempt(async () => { await api('POST', '/api/logout'); login(); }) }, '退出登录')),
+      h('li', {}, h('div', {}, '两步验证', h('small', {}, user.totp ? '已开启，登录时需要验证码' : '未开启')),
+        user.totp ? h('button', { onclick: () => attempt(disable2fa) }, '关闭') : h('button', { className: 'main', onclick: () => attempt(enable2fa) }, '开启'))),
+    user.admin && [h('h2', {}, '其他账号'),
+      list.length > 1 ? h('ul', { className: 'cards' }, list.filter((u) => u.id !== user.id).map((u) => h('li', {},
+        h('div', {}, u.name, h('small', {}, [u.admin ? '管理员' : '普通账号', u.totp && '已开启两步验证'].filter(Boolean).join(' · '))), others(u))))
+        : h('p', { className: 'soft' }, '只有你一个账号。不能删除正在使用的账号；想换名字，直接修改用户名即可。'),
+      h('p', {}, h('button', { onclick: add }, '添加账号'))],
     h('h2', {}, '修改密码'),
     h('form', { className: 'form narrow', onsubmit: change },
       h('input', { hidden: true, autocomplete: 'username', value: user.name }),
-      field('当前密码', { name: 'old', type: 'password', required: true, autocomplete: 'current-password' }),
+      secretField(),
       field('新密码（至少 8 位）', { name: 'fresh', type: 'password', required: true, minLength: 8, autocomplete: 'new-password' }),
-      error, h('div', {}, h('button', {}, '修改密码'))),
-    h('h2', {}, `当前账号：${user.name}`),
-    h('button', { onclick: () => attempt(async () => { await api('POST', '/api/logout'); login(); }) }, '退出登录'));
+      error, h('div', {}, h('button', {}, '修改密码'))));
 }
 
 // ---- 入口 ----

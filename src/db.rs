@@ -12,6 +12,8 @@ pub struct User {
     pub id: i64,
     pub name: String,
     pub admin: bool,
+    /// Whether two-step verification is on.
+    pub totp: bool,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -40,7 +42,12 @@ fn share(r: &Row) -> rusqlite::Result<Share> {
 }
 
 fn user(r: &Row) -> rusqlite::Result<User> {
-    Ok(User { id: r.get(0)?, name: r.get(1)?, admin: r.get(2)? })
+    Ok(User { id: r.get(0)?, name: r.get(1)?, admin: r.get(2)?, totp: r.get(3)? })
+}
+
+fn last_admin(c: &Connection, id: i64) -> rusqlite::Result<bool> {
+    let sql = "SELECT admin AND (SELECT count(*) FROM users WHERE admin) = 1 FROM users WHERE id = ?1";
+    Ok(c.query_row(sql, [id], |r| r.get(0)).optional()?.unwrap_or(false))
 }
 
 const SHARE: &str = "SELECT token, path, hash, expires, upload, created FROM shares";
@@ -58,9 +65,15 @@ impl Db {
              CREATE TABLE IF NOT EXISTS shares(
                token TEXT PRIMARY KEY, path TEXT NOT NULL, hash TEXT, expires INTEGER,
                upload INTEGER NOT NULL, created INTEGER NOT NULL);
-             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-             PRAGMA user_version = 1;",
+             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )?;
+        // Added after 0.1.0. `totp_step` is the last step a code was accepted for, so that none works twice.
+        for (name, kind) in [("totp", "TEXT"), ("totp_step", "INTEGER NOT NULL DEFAULT 0")] {
+            let known: bool = c.query_row("SELECT count(*) > 0 FROM pragma_table_info('users') WHERE name = ?1", [name], |r| r.get(0))?;
+            if !known {
+                c.execute_batch(&format!("ALTER TABLE users ADD COLUMN {name} {kind}"))?;
+            }
+        }
         Ok(Self(Mutex::new(c)))
     }
 
@@ -78,7 +91,7 @@ impl Db {
 
     pub fn users(&self) -> Result<Vec<User>> {
         let c = self.c();
-        let mut q = c.prepare("SELECT id, name, admin FROM users ORDER BY name")?;
+        let mut q = c.prepare("SELECT id, name, admin, totp IS NOT NULL FROM users ORDER BY name")?;
         Ok(q.query_map([], user)?.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -87,14 +100,51 @@ impl Db {
         Ok(self.c().execute("INSERT OR IGNORE INTO users(name, hash, admin) VALUES(?1, ?2, ?3)", params![name, hash, admin])? > 0)
     }
 
-    pub fn delete_user(&self, id: i64) -> Result<()> {
-        self.c().execute("DELETE FROM users WHERE id = ?1", [id])?;
-        Ok(())
+    /// False if this is the last admin.
+    pub fn delete_user(&self, id: i64) -> Result<bool> {
+        let c = self.c();
+        let last = last_admin(&c, id)?;
+        if !last {
+            c.execute("DELETE FROM users WHERE id = ?1", [id])?;
+        }
+        Ok(!last)
+    }
+
+    /// False if this would leave no admin.
+    pub fn set_admin(&self, id: i64, admin: bool) -> Result<bool> {
+        let c = self.c();
+        let last = !admin && last_admin(&c, id)?;
+        if !last {
+            c.execute("UPDATE users SET admin = ?2 WHERE id = ?1", params![id, admin])?;
+        }
+        Ok(!last)
+    }
+
+    /// False if the name is taken.
+    pub fn rename_user(&self, id: i64, name: &str) -> Result<bool> {
+        Ok(self.c().execute("UPDATE OR IGNORE users SET name = ?2 WHERE id = ?1", params![id, name])? > 0)
     }
 
     pub fn credentials(&self, name: &str) -> Result<Option<(User, String)>> {
-        let sql = "SELECT id, name, admin, hash FROM users WHERE name = ?1";
-        Ok(self.c().query_row(sql, [name], |r| Ok((user(r)?, r.get(3)?))).optional()?)
+        let sql = "SELECT id, name, admin, totp IS NOT NULL, hash FROM users WHERE name = ?1";
+        Ok(self.c().query_row(sql, [name], |r| Ok((user(r)?, r.get(4)?))).optional()?)
+    }
+
+    pub fn totp(&self, id: i64) -> Result<Option<String>> {
+        Ok(self.c().query_row("SELECT totp FROM users WHERE id = ?1", [id], |r| r.get(0)).optional()?.flatten())
+    }
+
+    /// Turns two-step verification on or off, and signs the user out everywhere except in session `keep`.
+    pub fn set_totp(&self, id: i64, secret: Option<&str>, step: i64, keep: &str) -> Result<()> {
+        let c = self.c();
+        c.execute("UPDATE users SET totp = ?2, totp_step = ?3 WHERE id = ?1", params![id, secret, step])?;
+        c.execute("DELETE FROM sessions WHERE user = ?1 AND token <> ?2", params![id, keep])?;
+        Ok(())
+    }
+
+    /// False if a code for this step or a later one was already used.
+    pub fn use_totp(&self, id: i64, step: i64) -> Result<bool> {
+        Ok(self.c().execute("UPDATE users SET totp_step = ?2 WHERE id = ?1 AND totp_step < ?2", [id, step])? > 0)
     }
 
     /// Also signs the user out everywhere. False if there is no such user.
@@ -112,7 +162,8 @@ impl Db {
     }
 
     pub fn session(&self, token_hash: &str) -> Result<Option<User>> {
-        let sql = "SELECT u.id, u.name, u.admin FROM sessions s JOIN users u ON u.id = s.user WHERE s.token = ?1 AND s.expires > ?2";
+        let sql = "SELECT u.id, u.name, u.admin, u.totp IS NOT NULL FROM sessions s JOIN users u ON u.id = s.user
+                   WHERE s.token = ?1 AND s.expires > ?2";
         Ok(self.c().query_row(sql, params![token_hash, now()], user).optional()?)
     }
 
@@ -192,7 +243,30 @@ mod tests {
         d.add_session("old", id, now() - 1).unwrap();
         assert!(d.session("old").unwrap().is_none());
         d.add_session("s2", id, now() + 9).unwrap();
-        d.delete_user(id).unwrap();
+        assert!(!d.delete_user(id).unwrap() && !d.set_admin(id, false).unwrap());
+        d.add_user("b", "h", true).unwrap();
+        assert!(d.delete_user(id).unwrap());
         assert!(d.session("s2").unwrap().is_none());
+    }
+
+    #[test]
+    fn upgrades_and_totp() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("app.db");
+        // The 0.1.0 table.
+        let old = "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, hash TEXT NOT NULL, admin INTEGER NOT NULL);
+                   INSERT INTO users VALUES(1, 'admin', 'h', 1); PRAGMA user_version = 1;";
+        Connection::open(&p).unwrap().execute_batch(old).unwrap();
+        drop(Db::open(&p).unwrap());
+        let d = Db::open(&p).unwrap();
+        assert!(!d.users().unwrap()[0].totp);
+        d.add_session("here", 1, now() + 9).unwrap();
+        d.add_session("there", 1, now() + 9).unwrap();
+        d.set_totp(1, Some("S"), 5, "here").unwrap();
+        assert!(d.session("here").unwrap().unwrap().totp);
+        assert!(d.session("there").unwrap().is_none());
+        assert!(!d.use_totp(1, 5).unwrap() && d.use_totp(1, 6).unwrap() && !d.use_totp(1, 6).unwrap());
+        d.add_user("b", "h", false).unwrap();
+        assert!(!d.rename_user(1, "b").unwrap() && d.rename_user(1, "我").unwrap());
     }
 }

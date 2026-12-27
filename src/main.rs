@@ -6,6 +6,7 @@ mod error;
 mod fsops;
 mod index;
 mod jobs;
+mod totp;
 mod transfer;
 mod zip;
 
@@ -21,6 +22,7 @@ const HELP: &str = "\
 用法：
   filebrowser-rs                启动服务
   filebrowser-rs passwd <用户>  重置密码（读取 FB_PASSWORD，未设置则随机生成并打印）
+  filebrowser-rs 2fa-off <用户> 关闭两步验证（手机丢失时用）
   filebrowser-rs health         健康检查（供 Docker 使用）
 
 环境变量：
@@ -65,6 +67,7 @@ fn main() {
     let r = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         [] => serve(),
         ["passwd", user] => passwd(user),
+        ["2fa-off", user] => totp_off(user),
         ["health"] => health(),
         _ => {
             println!("{HELP}");
@@ -84,6 +87,15 @@ fn passwd(user: &str) -> Fallible<()> {
         return Err(format!("没有用户 {user}").into());
     }
     println!("已重置 {user} 的密码{}", if random { format!("：{pass}") } else { String::new() });
+    Ok(())
+}
+
+fn totp_off(name: &str) -> Fallible<()> {
+    let (_, db) = open_db()?;
+    let users = db.users().map_err(|e| e.1)?;
+    let user = users.iter().find(|u| u.name == name).ok_or(format!("没有用户 {name}"))?;
+    db.set_totp(user.id, None, 0, "").map_err(|e| e.1)?;
+    println!("已关闭 {name} 的两步验证");
     Ok(())
 }
 
