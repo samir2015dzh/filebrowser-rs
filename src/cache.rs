@@ -9,6 +9,9 @@ use std::os::fd::AsRawFd;
 
 /// How much may stay cached behind the current position.
 const WINDOW: u64 = 8 << 20;
+/// `copy` leaves files below this size to be synced together by its caller: one flush per file makes
+/// copying many small files very slow.
+pub const SMALL: u64 = 1 << 20;
 
 /// Drops clean pages in the range; `len == 0` means "to the end of the file". Best effort.
 pub fn drop_range(f: &File, off: u64, len: u64) {
@@ -120,6 +123,10 @@ pub fn copy(src: File, dst: &mut File, mut progress: impl FnMut(u64) -> bool) ->
         if !progress(n as u64) {
             return Err(cancelled());
         }
+    }
+    if pos < SMALL {
+        flush_range(dst, 0, 0, libc::SYNC_FILE_RANGE_WRITE);
+        return Ok(());
     }
     behind.finish(dst)
 }

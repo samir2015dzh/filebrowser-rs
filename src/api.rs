@@ -1,10 +1,11 @@
-use crate::auth::{self, COOKIE, SESSION_DAYS, Throttle};
+use crate::auth::{self, CODE_LOCK, COOKIE, PASSWORD_LOCK, SESSION_DAYS, Throttle};
 use crate::db::{Db, Share, User};
 use crate::error::{Error, Result, bad, err};
 use crate::fsops::{self, Conflict, Fs, display, rel};
+use crate::guard::{Client, Guard};
 use crate::index::{self, Index};
 use crate::jobs::{Jobs, View};
-use crate::transfer;
+use crate::{totp, transfer};
 use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path as UrlPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header, request::Parts};
@@ -28,6 +29,7 @@ pub struct App {
     pub index: Arc<Index>,
     pub jobs: Jobs,
     pub throttle: Throttle,
+    pub guard: Guard,
     pub secret: String,
 }
 type Ctx = State<Arc<App>>;
@@ -43,7 +45,12 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/logout", post(logout))
         .route("/me", get(me))
         .route("/password", post(change_password))
+        .route("/name", post(change_name))
+        .route("/2fa/new", post(new_totp))
+        .route("/2fa", post(enable_totp).delete(disable_totp))
         .route("/users", get(users).post(add_user).delete(delete_user))
+        .route("/users/edit", post(edit_user))
+        .route("/bans", get(bans).delete(unban))
         .route("/list", get(list))
         .route("/search", get(search))
         .route("/file", get(file))
@@ -115,6 +122,16 @@ impl FromRequestParts<Arc<App>> for User {
     }
 }
 
+impl FromRequestParts<Arc<App>> for Client {
+    type Rejection = Error;
+    async fn from_request_parts(p: &mut Parts, app: &Arc<App>) -> Result<Self> {
+        let ConnectInfo(peer) = ConnectInfo::<SocketAddr>::from_request_parts(p, app)
+            .await
+            .map_err(|_| Error(StatusCode::INTERNAL_SERVER_ERROR, "无法识别客户端地址".into()))?;
+        Ok(app.guard.client(peer, &p.headers))
+    }
+}
+
 struct Admin(User);
 impl FromRequestParts<Arc<App>> for Admin {
     type Rejection = Error;
@@ -132,22 +149,94 @@ struct Credentials {
     password: String,
     #[serde(default)]
     admin: bool,
+    #[serde(default)]
+    code: String,
 }
 
-async fn login(
-    State(app): Ctx,
-    ConnectInfo(ip): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Json(c): Json<Credentials>,
-) -> Result<Response> {
-    let key = format!("{} {}", ip.ip(), c.name);
-    app.throttle.attempt(&key)?;
+/// Checks a two-step code. The limit is per user, whatever address the guesses come from.
+fn check_code(app: &App, user: i64, secret: &str, code: &str) -> Result<i64> {
+    let key = format!("code {user}");
+    app.throttle.attempt(&key, CODE_LOCK)?;
+    match totp::check(secret, code, auth::now()) {
+        Some(step) => {
+            app.throttle.clear(&key);
+            Ok(step)
+        }
+        None => bad("验证码不正确。如果一直不对，请检查手机和服务器的时间"),
+    }
+}
+
+/// Asks for the password again before a sensitive change.
+async fn confirm(app: &App, user: &User, password: String) -> Result<()> {
+    let key = format!("change {}", user.id);
+    app.throttle.attempt(&key, PASSWORD_LOCK)?;
+    let hash = app.db.credentials(&user.name)?.map(|c| c.1);
+    if !auth::verify(password, hash).await? {
+        return bad("当前密码不正确");
+    }
+    app.throttle.clear(&key);
+    Ok(())
+}
+
+fn user_name(name: &str) -> Result<&str> {
+    let name = name.trim();
+    if name.is_empty() || name.len() > 64 { bad("用户名无效") } else { Ok(name) }
+}
+
+fn check_ban(app: &App, client: &Client) -> Result<()> {
+    match app.db.banned(&client.ip)? {
+        Some(until) => {
+            let hours = (until - auth::now() + 3599) / 3600;
+            err(StatusCode::FORBIDDEN, format!("输错次数过多，你的 IP（{}）已被封禁，约 {hours} 小时后自动解除", client.ip))
+        }
+        None => Ok(()),
+    }
+}
+
+fn count_failure(app: &App, client: &Client) -> Result<()> {
+    if app.guard.failed(client) {
+        app.db.ban(&client.ip, auth::now() + app.guard.hours * 3600)?;
+        eprintln!("login: banned {} for {} hours", client.ip, app.guard.hours);
+    }
+    Ok(())
+}
+
+/// Checks a password typed by someone who is not signed in.
+async fn verify_guest(app: &App, client: &Client, password: String, hash: Option<String>) -> Result<bool> {
+    let ok = auth::verify(password, hash).await?;
+    // Again after the wait: of many guesses sent at once, those past the limit must learn nothing.
+    check_ban(app, client)?;
+    if !ok {
+        count_failure(app, client)?;
+    }
+    Ok(ok)
+}
+
+async fn login(State(app): Ctx, client: Client, headers: HeaderMap, Json(c): Json<Credentials>) -> Result<Response> {
+    check_ban(&app, &client)?;
+    let key = format!("{} {}", client.ip, c.name);
+    app.throttle.attempt(&key, PASSWORD_LOCK)?;
     let (user, hash) = app.db.credentials(&c.name)?.unzip();
-    if !auth::verify(c.password, hash).await? {
+    if !verify_guest(&app, &client, c.password, hash).await? {
         return err(StatusCode::UNAUTHORIZED, "用户名或密码错误");
     }
     let user = user.expect("verified against its hash");
     app.throttle.clear(&key);
+    if let Some(secret) = app.db.totp(user.id)? {
+        if c.code.is_empty() {
+            return Ok(Json(json!({ "need_code": true })).into_response());
+        }
+        let step = match check_code(&app, user.id, &secret, &c.code) {
+            Err(e) if e.0 == StatusCode::BAD_REQUEST => {
+                count_failure(&app, &client)?;
+                return Err(e);
+            }
+            r => r?,
+        };
+        if !app.db.use_totp(user.id, step)? {
+            return bad("这个验证码已经用过，请等下一个");
+        }
+    }
     let token = auth::random_token();
     let age = SESSION_DAYS * 86400;
     app.db.add_session(&auth::sha256(&token), user.id, auth::now() + age)?;
@@ -172,14 +261,59 @@ struct NewPassword {
 }
 
 async fn change_password(State(app): Ctx, user: User, Json(b): Json<NewPassword>) -> Ok_ {
-    let key = format!("change {}", user.id);
-    app.throttle.attempt(&key)?;
-    let hash = app.db.credentials(&user.name)?.map(|c| c.1);
-    if !auth::verify(b.old, hash).await? {
-        return bad("当前密码不正确");
-    }
-    app.throttle.clear(&key);
+    confirm(&app, &user, b.old).await?;
     app.db.set_password(&user.name, &auth::hash(b.new).await?)?;
+    ok()
+}
+
+#[derive(Deserialize)]
+struct Name {
+    name: String,
+}
+
+async fn change_name(State(app): Ctx, user: User, Json(b): Json<Name>) -> Ok_ {
+    if !app.db.rename_user(user.id, user_name(&b.name)?)? {
+        return err(StatusCode::CONFLICT, "用户名已存在");
+    }
+    ok()
+}
+
+/// Only proposes a secret. Nothing changes until a code made from it is sent back.
+async fn new_totp(user: User) -> Ok_ {
+    let secret = totp::new_secret();
+    let uri = totp::uri(&user.name, &secret);
+    let (size, path) = totp::qr(&uri).ok_or(Error(StatusCode::INTERNAL_SERVER_ERROR, "无法生成二维码".into()))?;
+    Ok(Json(json!({ "secret": secret, "uri": uri, "qr": { "size": size, "path": path } })))
+}
+
+#[derive(Deserialize)]
+struct Totp {
+    password: String,
+    code: String,
+    #[serde(default)]
+    secret: String,
+}
+
+fn this_session(headers: &HeaderMap) -> String {
+    auth::sha256(&auth::cookie(headers, COOKIE).unwrap_or_default())
+}
+
+async fn enable_totp(State(app): Ctx, user: User, headers: HeaderMap, Json(b): Json<Totp>) -> Ok_ {
+    if user.totp {
+        return bad("两步验证已经开启");
+    }
+    confirm(&app, &user, b.password).await?;
+    let step = check_code(&app, user.id, &b.secret, &b.code)?;
+    app.db.set_totp(user.id, Some(&b.secret), step, &this_session(&headers))?;
+    ok()
+}
+
+async fn disable_totp(State(app): Ctx, user: User, headers: HeaderMap, Json(b): Json<Totp>) -> Ok_ {
+    confirm(&app, &user, b.password).await?;
+    if let Some(secret) = app.db.totp(user.id)? {
+        check_code(&app, user.id, &secret, &b.code)?;
+        app.db.set_totp(user.id, None, 0, &this_session(&headers))?;
+    }
     ok()
 }
 
@@ -188,10 +322,7 @@ async fn users(State(app): Ctx, _: Admin) -> Result<Json<Vec<User>>> {
 }
 
 async fn add_user(State(app): Ctx, _: Admin, Json(c): Json<Credentials>) -> Ok_ {
-    let name = c.name.trim();
-    if name.is_empty() || name.len() > 64 {
-        return bad("用户名无效");
-    }
+    let name = user_name(&c.name)?;
     if !app.db.add_user(name, &auth::hash(c.password).await?, c.admin)? {
         return err(StatusCode::CONFLICT, "用户名已存在");
     }
@@ -204,11 +335,56 @@ struct Id {
 }
 
 async fn delete_user(State(app): Ctx, Admin(me): Admin, Query(q): Query<Id>) -> Ok_ {
-    // An admin always remains, since nobody can delete themselves.
     if q.id == me.id {
-        return bad("不能删除当前登录的账号");
+        return bad("不能删除当前登录的账号，请先用另一个管理员账号登录");
     }
-    app.db.delete_user(q.id)?;
+    if !app.db.delete_user(q.id)? {
+        return bad(LAST_ADMIN);
+    }
+    ok()
+}
+
+const LAST_ADMIN: &str = "至少要保留一个管理员";
+
+#[derive(Deserialize)]
+struct EditUser {
+    id: i64,
+    admin: Option<bool>,
+    #[serde(default)]
+    totp_off: bool,
+}
+
+async fn edit_user(State(app): Ctx, Admin(me): Admin, Json(b): Json<EditUser>) -> Ok_ {
+    // Otherwise a stolen session could switch off its own second step without a code.
+    if b.id == me.id {
+        return bad("不能在这里修改当前登录的账号");
+    }
+    if let Some(admin) = b.admin
+        && !app.db.set_admin(b.id, admin)?
+    {
+        return bad(LAST_ADMIN);
+    }
+    if b.totp_off {
+        app.db.set_totp(b.id, None, 0, "")?;
+    }
+    ok()
+}
+
+/// Also tells how the admin's own address looks from here, to show whether a proxy passes it on.
+async fn bans(State(app): Ctx, _: Admin, me: Client) -> Ok_ {
+    Ok(Json(json!({
+        "bans": app.db.bans()?, "tries": app.guard.tries, "hours": app.guard.hours,
+        "me": me.ip, "private": me.private, "untrusted_proxy": me.untrusted_proxy,
+    })))
+}
+
+#[derive(Deserialize)]
+struct IpQ {
+    ip: String,
+}
+
+async fn unban(State(app): Ctx, _: Admin, Query(q): Query<IpQ>) -> Ok_ {
+    app.db.unban(Some(&q.ip))?;
     ok()
 }
 
@@ -549,15 +725,16 @@ struct PasswordB {
 async fn public_auth(
     State(app): Ctx,
     UrlPath(token): UrlPath<String>,
-    ConnectInfo(ip): ConnectInfo<SocketAddr>,
+    client: Client,
     headers: HeaderMap,
     Json(b): Json<PasswordB>,
 ) -> Result<Response> {
     let s = live(&app, &token)?;
     let Some(hash) = s.hash else { return Ok(ok()?.into_response()) };
-    let key = format!("{} share {token}", ip.ip());
-    app.throttle.attempt(&key)?;
-    if !auth::verify(b.password, Some(hash.clone())).await? {
+    check_ban(&app, &client)?;
+    let key = format!("{} share {token}", client.ip);
+    app.throttle.attempt(&key, PASSWORD_LOCK)?;
+    if !verify_guest(&app, &client, b.password, Some(hash.clone())).await? {
         return err(StatusCode::UNAUTHORIZED, "密码错误");
     }
     app.throttle.clear(&key);

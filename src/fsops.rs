@@ -12,7 +12,7 @@ use std::fs::File;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 /// Name prefix of files still being written. They are hidden from listings and the index.
 pub const PART_PREFIX: &str = ".fbrs-part-";
@@ -84,6 +84,24 @@ pub fn part_name() -> OsString {
 /// `Dir` holds an O_PATH descriptor, which cannot be read or changed. This opens a real one.
 pub fn readable(dir: &Dir) -> io::Result<OwnedFd> {
     Ok(rustix::fs::openat(dir, ".", OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?)
+}
+
+/// Only root may give files away. Without this, everything a container running as root writes would
+/// belong to root, and other programs using the same folders could not change it.
+static CHOWN: LazyLock<bool> = LazyLock::new(|| rustix::process::geteuid().is_root());
+
+/// Gives a new item the owner of the directory it is in. Best effort: some file systems have no owners.
+pub fn adopt(dir: &Dir, name: &OsStr) {
+    if *CHOWN && let Ok(m) = dir.dir_metadata() {
+        set_owner(dir, name, &m);
+    }
+}
+
+fn set_owner(dir: &Dir, name: &OsStr, like: &Metadata) {
+    if *CHOWN {
+        let (u, g) = (rustix::fs::Uid::from_raw(like.uid()), rustix::fs::Gid::from_raw(like.gid()));
+        let _ = rustix::fs::chownat(dir, name, Some(u), Some(g), AtFlags::SYMLINK_NOFOLLOW);
+    }
 }
 
 fn id(m: &Metadata) -> (u64, u64) {
@@ -209,11 +227,22 @@ impl Fs {
     }
 
     pub fn mkdir(&self, p: &Path) -> io::Result<()> {
-        self.root.create_dir(p)
+        let (dir, name) = self.parent(p)?;
+        dir.create_dir(&name)?;
+        adopt(&dir, &name);
+        Ok(())
     }
 
     pub fn mkdir_all(&self, p: &Path) -> io::Result<()> {
-        self.root.create_dir_all(p)
+        let mut at = PathBuf::new();
+        for part in p.iter() {
+            at.push(part);
+            match self.mkdir(&at) {
+                Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     pub fn rename(&self, p: &Path, name: &str) -> io::Result<()> {
@@ -263,7 +292,8 @@ impl Fs {
             }
         }
         let tmp = part_name();
-        let done = copy_tree(&from, &name, &to, &tmp, job).and_then(|_| place(&to, &tmp, &to, &name, conflict));
+        let sync = || if meta.is_dir() || meta.len() < cache::SMALL { Ok(rustix::fs::syncfs(readable(&to)?)?) } else { Ok(()) };
+        let done = copy_tree(&from, &name, &to, &tmp, job).and_then(|_| sync()).and_then(|_| place(&to, &tmp, &to, &name, conflict));
         let placed = match done {
             Ok(n) => n,
             Err(e) => {
@@ -389,6 +419,7 @@ fn copy_tree(from: &Dir, name: &OsStr, to: &Dir, new: &OsStr, job: &dyn Progress
     if m.is_symlink() {
         let target = rustix::fs::readlinkat(from, name, Vec::new())?;
         rustix::fs::symlinkat(&target, to, new)?;
+        set_owner(to, new, &m);
         let _ = rustix::fs::utimensat(to, new, &times, AtFlags::SYMLINK_NOFOLLOW);
     } else if m.is_dir() {
         let src = from.open_dir(name)?;
@@ -400,7 +431,8 @@ fn copy_tree(from: &Dir, name: &OsStr, to: &Dir, new: &OsStr, job: &dyn Progress
                 copy_tree(&src, &n, &dst, &n, job)?;
             }
         }
-        // Not every file system stores modes and times (exFAT, SMB); the data is what matters.
+        // Not every file system stores owners, modes and times (exFAT, SMB); the data is what matters.
+        set_owner(to, new, &m);
         let dst = readable(&dst)?;
         let _ = rustix::fs::fchmod(&dst, mode);
         let _ = rustix::fs::futimens(&dst, &times);
@@ -408,6 +440,7 @@ fn copy_tree(from: &Dir, name: &OsStr, to: &Dir, new: &OsStr, job: &dyn Progress
         let (src, _) = read_in(from, name)?;
         let mut dst = create_in(to, new)?;
         cache::copy(src, &mut dst, |n| job.bytes(n))?;
+        set_owner(to, new, &m);
         let _ = rustix::fs::fchmod(&dst, mode);
         let _ = rustix::fs::futimens(&dst, &times);
     } else {
@@ -482,6 +515,29 @@ mod tests {
         assert!(f.transfer(&p("/a"), &p("/a/b"), false, Conflict::Fail, &NoCancel).is_err());
         assert!(f.transfer(&p("/a"), &p("/dst/loop/b"), false, Conflict::Fail, &NoCancel).is_err());
         assert_eq!(fs::read_dir(t.path().join("root/a/b")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn owners() {
+        if !*CHOWN {
+            return;
+        }
+        let (t, f) = setup();
+        let r = t.path().join("root");
+        let own = |p: &str| {
+            let m = fs::symlink_metadata(r.join(p)).unwrap();
+            (std::os::unix::fs::MetadataExt::uid(&m), std::os::unix::fs::MetadataExt::gid(&m))
+        };
+        fs::create_dir(r.join("mine")).unwrap();
+        std::os::unix::fs::chown(r.join("mine"), Some(1234), Some(1235)).unwrap();
+        f.mkdir_all(Path::new("mine/x/y")).unwrap();
+        f.mkdir_all(Path::new("mine/x")).unwrap();
+        assert_eq!((own("mine/x"), own("mine/x/y")), ((1234, 1235), (1234, 1235)));
+        fs::write(r.join("mine/x/f"), "1").unwrap();
+        std::os::unix::fs::chown(r.join("mine/x/f"), Some(77), Some(78)).unwrap();
+        fs::create_dir(r.join("copy")).unwrap();
+        f.transfer(Path::new("mine/x"), Path::new("copy"), false, Conflict::Fail, &NoCancel).unwrap();
+        assert_eq!((own("copy"), own("copy/x"), own("copy/x/f")), ((0, 0), (1234, 1235), (77, 78)));
     }
 
     #[test]
