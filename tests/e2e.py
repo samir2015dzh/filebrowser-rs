@@ -44,6 +44,60 @@ def up():
     try: return Client()("GET", "/health", raw=True)[0] == 200
     except OSError: return False
 
+def start():
+    global srv
+    srv = subprocess.Popen([BIN], env=ENV, stderr=subprocess.DEVNULL)
+    wait(up)
+
+def resumable():
+    data, M = os.urandom(20 << 20), 1 << 20
+    q = dict(path="/续传/大.bin", size=len(data), mtime=1500000000000)
+    url, dst = "/api/upload/part", f"{ROOT}/续传"
+    part = lambda at, end, **k: a("PUT", url, data[at:end], offset=at, **q | k)
+    eq(a("POST", url, **q), (200, {"offset": 0}))
+    eq(part(0, 8 * M), (200, {"offset": 8 * M}))
+    eq(a("POST", url, **q), (200, {"offset": 8 * M}))
+    # 位置超前时告诉对方从哪里接；重复发送的部分会被覆盖，不会重复追加。
+    eq(part(9 * M, 10 * M), (200, {"offset": 8 * M}))
+    eq(part(4 * M, 9 * M), (200, {"offset": 9 * M}))
+    eq(part(9 * M, 9 * M + 5, size=9 * M + 5), (200, {"offset": 0}))  # 大小不同就是另一个上传
+    a("DELETE", url, **q | {"size": 9 * M + 5})
+    # 连接断在一块中间：已收到的保留。旧连接没断干净时，新连接直接接手。
+    def half(n):
+        s = socket.create_connection(("127.0.0.1", PORT))
+        s.sendall((f"PUT {url}?{urllib.parse.urlencode(q | {'offset': 9 * M})} HTTP/1.1\r\nHost: x\r\nX-Requested-With: t\r\n"
+                   f"Cookie: fbrs={a.cookies['fbrs']}\r\nContent-Length: {8 * M}\r\n\r\n").encode() + data[9 * M:9 * M + n])
+        return s
+    s = half(3 * M)
+    wait(lambda: a("POST", url, **q)[1]["offset"] >= 11 * M)
+    eq(part(10 * M, 13 * M), (200, {"offset": 13 * M}))
+    s.close()
+    # 列表和打包里看不到，重启后还在（最后一块可能没落盘，重发）。
+    eq(a("GET", "/api/list", path="/续传")[1]["items"], [])
+    srv.terminate(); srv.wait(); time.sleep(1.1); start(); time.sleep(1.1)
+    eq(a("POST", url, **q), (200, {"offset": 0}))
+    eq(part(12 * M, 14 * M), (200, {"offset": 14 * M}))
+    eq(a("POST", url, **q), (200, {"offset": 14 * M}))
+    eq(part(14 * M, 20 * M, attempt="1"), (200, {"path": "/续传/大.bin"}))
+    eq(open(f"{dst}/大.bin", "rb").read() == data, True)
+    eq(int(os.stat(f"{dst}/大.bin").st_mtime), 1500000000)
+    eq(os.listdir(dst), ["大.bin"])
+    # 答复丢失后重问，不会报重名，也不会再传一遍。
+    eq(a("POST", url, attempt="1", **q), (200, {"path": "/续传/大.bin"}))
+    eq(a("POST", url, attempt="2", **q)[0], 409)
+    eq(a("POST", url, **q)[0], 409)
+    eq(a("POST", url, conflict="overwrite", **q), (200, {"offset": 0}))
+    eq(part(0, 1 * M, conflict="overwrite")[0], 200)
+    eq(a("DELETE", url, **q)[0], 200); eq(a("DELETE", url, **q)[0], 200)
+    eq(os.listdir(dst), ["大.bin"])
+    eq(part(0, 5, path="/续传/超.bin", size=4)[0], 400)
+    eq(a("POST", url, path="/续传/x", size=1 << 60)[0], 507)
+    eq(a("POST", url, path="/续传/x")[0], 400)
+    eq(a("POST", url, path="/../x", size=1)[0], 400)
+    eq(Client()("POST", url, **q)[0], 401)
+    eq(a("DELETE", url, **q | {"path": "/续传/超.bin", "size": 4})[0], 200)
+    assert not any(n.startswith(".fbrs") for n in os.listdir(dst)), os.listdir(dst)
+
 try:
     wait(up)
     eq(subprocess.run([BIN, "health"], env=ENV).returncode, 0)
@@ -85,6 +139,7 @@ try:
     eq(a("PUT", "/api/upload", b"y", path="/新/子/大.bin", conflict="overwrite")[0], 200)
     eq(open(f"{ROOT}/新/子/大.bin").read(), "y")
     eq(a("PUT", "/api/upload", b"", path="/新/空")[0], 200)
+    resumable()
     s = socket.create_connection(("127.0.0.1", PORT))
     s.sendall((f"PUT /api/upload?path=/cut HTTP/1.1\r\nHost: x\r\nX-Requested-With: t\r\nCookie: fbrs={a.cookies['fbrs']}\r\n"
                "Content-Length: 9999999\r\n\r\n").encode() + b"z" * 3000000)
@@ -115,6 +170,14 @@ try:
     eq(anon("GET", f"/api/public/{lock}")[0], 200)
     eq(anon("PUT", f"/api/public/{lock}/upload", b"new", path="/空", conflict="overwrite")[1]["path"], "/空 (1)")
     eq(os.path.getsize(f"{ROOT}/新/空"), 0)
+    vu, vq = f"/api/public/{lock}/upload/part", dict(path="/访客", size=4)
+    eq(anon("PUT", vu, b"ab", key="1", offset=0, **vq)[1], {"offset": 2})
+    eq(anon("POST", vu, key="2", **vq)[1], {"offset": 0})
+    eq(a("PUT", "/api/upload/part", b"zz", path="/新/访客", size=4, offset=0)[1], {"offset": 2})
+    eq(anon("PUT", vu, b"cd", key="1", offset=2, **vq)[1], {"path": "/访客"})
+    eq(open(f"{ROOT}/新/访客").read(), "abcd")
+    eq(Client()("POST", vu, **vq)[0], 401); eq(anon("POST", pub + "/upload/part", **vq)[0], 403)
+    a("DELETE", "/api/upload/part", path="/新/访客", size=4)
 
     # 改名、移动、复制、删除
     eq(a("POST", "/api/mkdir", {"path": "/目标"})[0], 200); eq(a("POST", "/api/mkdir", {"path": "/目标"})[0], 409)

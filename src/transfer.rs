@@ -156,33 +156,19 @@ impl Drop for Part {
     }
 }
 
-struct Sink {
-    file: File,
-    pos: u64,
-    behind: WriteBehind,
+pub struct Sink {
+    pub file: File,
+    pub pos: u64,
+    pub behind: WriteBehind,
+    /// Held for as long as the file is being written.
+    pub _guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
-/// Stores a request body as `path` and returns its final path. Missing directories are created.
-pub async fn receive(fs: &Fs, path: PathBuf, conflict: Conflict, mtime: Option<i64>, body: Body) -> Result<PathBuf> {
-    let name = path.file_name().ok_or(Error(StatusCode::BAD_REQUEST, "缺少文件名".into()))?.to_os_string();
-    for part in path.iter() {
-        fsops::check_name(&part.to_string_lossy())?;
-    }
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_owned();
-    if !fsops::is_root(&parent) {
-        fs.mkdir_all(&parent)?;
-    }
-    let dir = fs.dir(&parent)?;
-    if conflict == Conflict::Fail && dir.symlink_metadata(&name).is_ok() {
-        return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
-    }
-    let tmp = part_name();
-    let mut sink = Sink { file: fsops::create_in(&dir, &tmp)?, pos: 0, behind: WriteBehind::default() };
-    fsops::adopt(&dir, &tmp);
-    let mut part = Part { dir, name: Some(tmp.clone()) };
-
+/// Appends a request body and makes it durable. More data than fits before `end` is an error.
+pub async fn write_body(mut sink: Sink, body: Body, end: u64) -> Result<Sink> {
     let mut stream = body.into_data_stream();
     let mut done = false;
+    let mut expected = sink.pos;
     while !done {
         let (mut batch, mut size) = (Vec::new(), 0);
         while size < 1 << 20 {
@@ -198,6 +184,10 @@ pub async fn receive(fs: &Fs, path: PathBuf, conflict: Conflict, mtime: Option<i
                 }
             }
         }
+        expected += size as u64;
+        if expected > end {
+            return err(StatusCode::BAD_REQUEST, "数据超出文件大小");
+        }
         sink = spawn_blocking(move || {
             for b in batch {
                 sink.file.write_all(&b)?;
@@ -206,14 +196,32 @@ pub async fn receive(fs: &Fs, path: PathBuf, conflict: Conflict, mtime: Option<i
             sink.behind.advance(&sink.file, sink.pos);
             if done {
                 sink.behind.finish(&sink.file)?;
-                if let Some(ms) = mtime.filter(|m| *m > 0) {
-                    let _ = sink.file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_millis(ms as u64));
-                }
             }
             Ok::<_, io::Error>(sink)
         })
         .await??;
     }
+    Ok(sink)
+}
+
+pub fn set_mtime(file: &File, ms: Option<i64>) {
+    if let Some(ms) = ms.filter(|m| *m > 0) {
+        let _ = file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_millis(ms as u64));
+    }
+}
+
+/// Stores a request body as `path` and returns its final path. Missing directories are created.
+pub async fn receive(fs: &Fs, path: &Path, conflict: Conflict, mtime: Option<i64>, body: Body) -> Result<PathBuf> {
+    let (parent, name) = fsops::target(path)?;
+    fs.mkdir_all(&parent)?;
+    let dir = fs.dir(&parent)?;
+    fsops::check_conflict(&dir, &name, conflict)?;
+    let tmp = part_name();
+    let sink = Sink { file: fsops::create_in(&dir, &tmp)?, pos: 0, behind: WriteBehind::default(), _guard: None };
+    fsops::adopt(&dir, &tmp);
+    let mut part = Part { dir, name: Some(tmp.clone()) };
+    let sink = write_body(sink, body, u64::MAX).await?;
+    set_mtime(&sink.file, mtime);
     let placed = place(&part.dir, &tmp, &part.dir, &name, conflict)?;
     part.name = None;
     Ok(fsops::join(&parent, &placed))
