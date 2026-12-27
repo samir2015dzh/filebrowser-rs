@@ -419,7 +419,21 @@ async function enqueue(list) {
   tasks();
 }
 
-function next() {
+const PART = 8 << 20;
+const RETRIES = 30;
+const wait = (ms) => new Promise((ok) => setTimeout(ok, ms));
+const random = () => Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => b.toString(16).padStart(2, '0')).join('');
+// 分享页的访客没有账号，用这个标记认出是不是同一个人在续传。
+const visitor = () => {
+  if (!share) return undefined;
+  try {
+    return (localStorage.uploader ??= random());
+  } catch {
+    return (visitor.key ??= random());
+  }
+};
+
+async function next() {
   const u = queue.shift();
   current = u ?? null;
   if (!u) {
@@ -427,37 +441,118 @@ function next() {
     uploads.done = uploads.failed = 0;
     return tasks();
   }
-  const x = (u.xhr = new XMLHttpRequest());
-  x.open('PUT', base + '/upload' + query({ path: u.path, conflict: u.conflict, mtime: u.file.lastModified }));
-  x.setRequestHeader('X-Requested-With', 'fb');
-  let last = 0;
-  x.upload.onprogress = (e) => {
-    u.sent = e.loaded;
-    if (Date.now() - last > 300) { last = Date.now(); tasks(); }
-  };
-  x.onloadend = () => {
-    if (x.status === 200) uploads.done++;
-    else if (!u.cancelled) {
+  tasks();
+  try {
+    await send(u);
+    uploads.done++;
+  } catch (e) {
+    if (u.cancelled) {
+      if (u.parts) request(u, 'DELETE', '/upload/part').catch(() => {});
+    } else {
       uploads.failed++;
-      let msg = '连接中断';
-      try { msg = JSON.parse(x.responseText).error ?? msg; } catch { /* 没有响应内容 */ }
-      toast(`${u.file.name}：${msg}`);
+      toast(`${u.file.name}：${e.message}`);
     }
-    if (u.dir === view.path && !location.hash.startsWith('#!') && (!queue.length || uploads.done % 20 === 0)) attempt(reload);
-    next();
-  };
-  x.send(u.file);
+  }
+  if (u.dir === view.path && !location.hash.startsWith('#!') && (!queue.length || uploads.done % 20 === 0)) attempt(reload);
+  next();
+}
+
+// 大文件分块发送，每块都从服务器已收到的位置接着传；小文件一次发完。连接断了就等一会儿再试。
+async function send(u) {
+  let failures = 0;
+  let best = -1;
+  for (;;) {
+    while (u.paused && !u.cancelled) await new Promise((ok) => (u.wake = ok));
+    if (u.cancelled) throw new Error('已取消');
+    try {
+      u.parts = u.file.size > PART && !u.whole;
+      if (u.parts) {
+        let r = await request(u, 'POST', '/upload/part');
+        if (r.whole) { u.whole = true; continue; }
+        if (r.offset && u.from == null) u.from = r.offset;
+        u.from ??= 0;
+        while (!r.path) {
+          const at = r.offset;
+          if (at > best) { best = at; failures = 0; }
+          u.sent = at;
+          u.waiting = false;
+          tasks();
+          r = await request(u, 'PUT', '/upload/part', u.file.slice(at, at + PART), at);
+        }
+      } else {
+        u.waiting = false;
+        u.sent = 0;
+        await request(u, 'PUT', '/upload', u.file, 0);
+      }
+      return;
+    } catch (e) {
+      if (!e.retry || u.cancelled) throw e;
+      if (u.paused) continue;
+      if (++failures > RETRIES) throw new Error(u.parts ? '一直连不上服务器。已传的部分会保留 7 天，重新选择这个文件就能接着传' : '一直连不上服务器');
+      await u.file.slice(0, 1).arrayBuffer().catch(() => { throw new Error('文件在上传过程中被修改或移走了'); });
+      u.waiting = true;
+      tasks();
+      await Promise.race([wait(Math.min(1000 * 2 ** (failures - 1), 30000)), new Promise((ok) => (u.wake = ok))]);
+    }
+  }
+}
+
+function request(u, method, path, body, offset) {
+  return new Promise((ok, no) => {
+    const x = (u.xhr = new XMLHttpRequest());
+    x.open(method, base + path + query({
+      path: u.path, conflict: u.conflict, mtime: u.file.lastModified, size: u.file.size, offset, key: visitor(), attempt: (u.attempt ??= random()),
+    }));
+    x.setRequestHeader('X-Requested-With', 'fb');
+    // 网络切换后，旧连接可能一直没有动静也不报错。
+    let stall;
+    const alive = (ms) => { clearTimeout(stall); stall = setTimeout(() => x.abort(), ms); };
+    alive(90000);
+    let last = 0;
+    x.upload.onprogress = (e) => {
+      alive(90000);
+      u.sent = offset + e.loaded;
+      if (Date.now() - last > 300) { last = Date.now(); tasks(); }
+    };
+    x.upload.onload = () => alive(300000);
+    x.onloadend = () => {
+      clearTimeout(stall);
+      let r;
+      try { r = JSON.parse(x.responseText); } catch { /* 没有响应内容 */ }
+      if (x.status === 200 && r) return ok(r);
+      const e = new Error(r?.error ?? (x.status === 413 ? '反向代理限制了上传大小' : x.status ? `服务器返回 ${x.status}` : '连接中断'));
+      e.retry = [0, 408, 429, 502, 503, 504].includes(x.status);
+      no(e);
+    };
+    x.send(body);
+  });
+}
+
+function pause(u, on) {
+  u.paused = on;
+  u.waiting = false;
+  on ? u.xhr?.abort() : u.wake?.();
   tasks();
 }
+function cancelUploads() {
+  queue.length = 0;
+  current.cancelled = true;
+  current.xhr?.abort();
+  current.wake?.();
+}
+addEventListener('online', () => current?.waiting && current.wake?.());
 
 function tasks() {
   const bar = (v, max) => h('progress', max ? { value: v, max } : {});
   const out = [];
   if (current) {
+    const u = current;
+    const note = u.paused ? '已暂停' : u.waiting ? '连接中断，正在重试' : u.from ? `已从 ${size(u.from)} 处继续` : '';
     out.push(h('div', { className: 'task' },
-      h('div', {}, h('span', {}, `上传 ${current.file.name}`), queue.length > 0 && h('small', {}, `还有 ${queue.length} 个`),
-        h('button', { onclick: () => { queue.length = 0; current.cancelled = true; current.xhr.abort(); } }, '取消')),
-      bar(current.sent ?? 0, current.file.size), h('small', { className: 'soft' }, `${size(current.sent ?? 0)} / ${size(current.file.size)}`)));
+      h('div', {}, h('span', {}, `上传 ${u.file.name}`), queue.length > 0 && h('small', {}, `还有 ${queue.length} 个`),
+        u.parts && h('button', { onclick: () => pause(u, !u.paused) }, u.paused ? '继续' : '暂停'),
+        h('button', { onclick: cancelUploads }, '取消')),
+      bar(u.sent ?? 0, u.file.size), h('small', { className: 'soft' }, `${size(u.sent ?? 0)} / ${size(u.file.size)}`, note && ` · ${note}`)));
   }
   for (const j of watching.values()) {
     out.push(h('div', { className: 'task' },

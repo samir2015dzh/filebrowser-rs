@@ -64,6 +64,11 @@ pub struct WriteBehind {
 }
 
 impl WriteBehind {
+    /// For a file that is continued at `pos`.
+    pub fn at(pos: u64) -> Self {
+        Self { started: pos, dropped: pos }
+    }
+
     pub fn advance(&mut self, f: &File, pos: u64) {
         if pos - self.started < WINDOW {
             return;

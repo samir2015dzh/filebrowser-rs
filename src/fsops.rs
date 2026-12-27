@@ -16,6 +16,10 @@ use std::sync::{Arc, LazyLock};
 
 /// Name prefix of files still being written. They are hidden from listings and the index.
 pub const PART_PREFIX: &str = ".fbrs-part-";
+/// Partial uploads that can be continued later. They are kept for a while instead of being removed
+/// as leftovers.
+pub const UPLOAD_PREFIX: &str = ".fbrs-part-up-";
+const KEEP_UPLOADS: i64 = 7 * 86400;
 
 #[derive(Clone)]
 pub struct Fs {
@@ -146,6 +150,42 @@ pub enum Conflict {
     Overwrite,
 }
 
+/// Whether a file here can be written in several goes. Mounts of cloud storage may send a file off
+/// each time it is closed, so of the FUSE file systems only those known to be backed by a local disk
+/// count.
+pub fn appendable(dir: &Dir) -> bool {
+    use std::os::fd::AsRawFd;
+    let kind = || {
+        let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", dir.as_raw_fd())).ok()?;
+        let id = info.lines().find_map(|l| l.strip_prefix("mnt_id:"))?.trim().to_owned();
+        let mounts = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+        mount_type(&mounts, &id).map(str::to_owned)
+    };
+    kind().is_none_or(|k| !k.starts_with("fuse") || matches!(&*k, "fuseblk" | "fuse.mergerfs" | "fuse.shfs"))
+}
+
+fn mount_type<'a>(mountinfo: &'a str, id: &str) -> Option<&'a str> {
+    let line = mountinfo.lines().find(|l| l.split(' ').next() == Some(id))?;
+    line.split_once(" - ")?.1.split(' ').next()
+}
+
+/// Splits a new file's path into directory and name, checking every part of it.
+pub fn target(path: &Path) -> Result<(PathBuf, OsString)> {
+    let Some(name) = path.file_name() else { return bad("缺少文件名") };
+    path.iter().try_for_each(|p| check_name(&p.to_string_lossy()))?;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    Ok((parent.into(), name.into()))
+}
+
+/// Finds out before an upload what `place` would refuse after it.
+pub fn check_conflict(dir: &Dir, name: &OsStr, conflict: Conflict) -> io::Result<()> {
+    match (dir.symlink_metadata(name), conflict) {
+        (Ok(_), Conflict::Fail) => Err(io::ErrorKind::AlreadyExists.into()),
+        (Ok(m), Conflict::Overwrite) if m.is_dir() => Err(other("不能覆盖已有的目录")),
+        _ => Ok(()),
+    }
+}
+
 /// Moves a finished item to its final name, honouring the conflict policy. Returns that name.
 pub fn place(from: &Dir, tmp: &OsStr, to: &Dir, name: &OsStr, conflict: Conflict) -> io::Result<OsString> {
     if conflict == Conflict::Overwrite {
@@ -235,7 +275,7 @@ impl Fs {
 
     pub fn mkdir_all(&self, p: &Path) -> io::Result<()> {
         let mut at = PathBuf::new();
-        for part in p.iter() {
+        for part in p.iter().filter(|p| *p != ".") {
             at.push(part);
             match self.mkdir(&at) {
                 Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
@@ -372,9 +412,11 @@ pub fn create_in(dir: &Dir, name: &OsStr) -> io::Result<File> {
 }
 
 /// Removes a partial file or directory left behind by an earlier process. Returns false if it may
-/// belong to this one.
+/// belong to this one, or is an upload that may still be continued.
 pub fn remove_orphan(dir: &Dir, name: &OsStr, started: i64) -> bool {
-    dir.symlink_metadata(name).is_ok_and(|m| m.ctime() < started) && remove_tree(dir, name, &NoCancel).is_ok()
+    let upload = name.to_string_lossy().starts_with(UPLOAD_PREFIX);
+    let before = if upload { crate::auth::now() - KEEP_UPLOADS } else { started };
+    dir.symlink_metadata(name).is_ok_and(|m| m.ctime() < before) && remove_tree(dir, name, &NoCancel).is_ok()
 }
 
 fn tree_size(dir: &Dir, name: &OsStr) -> u64 {
@@ -570,5 +612,25 @@ mod tests {
         assert_eq!(f.rename(&p("/a"), "dst").unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         f.rename(&p("/a"), "c").unwrap();
         assert!(f.metadata(&p("/c/b/f.txt")).is_ok());
+    }
+
+    #[test]
+    fn mount_types() {
+        let m = "36 35 98:0 / /mnt rw shared:1 - ext4 /dev/sda1 rw\n40 36 0:50 / /mnt/cd2 rw - fuse.CloudFS CloudFS rw\n";
+        assert_eq!(mount_type(m, "40"), Some("fuse.CloudFS"));
+        assert_eq!(mount_type(m, "36"), Some("ext4"));
+        assert_eq!(mount_type(m, "4"), None);
+    }
+
+    #[test]
+    fn unfinished_uploads_are_kept_for_a_while() {
+        let t = tempfile::tempdir().unwrap();
+        let d = Dir::open_ambient_dir(t.path(), cap_std::ambient_authority()).unwrap();
+        let (old, new) = (format!("{PART_PREFIX}x"), format!("{UPLOAD_PREFIX}x"));
+        d.write(&old, "").unwrap();
+        d.write(&new, "").unwrap();
+        let later = crate::auth::now() + 10;
+        assert!(remove_orphan(&d, old.as_ref(), later) && !d.exists(&old));
+        assert!(!remove_orphan(&d, new.as_ref(), later) && d.exists(&new));
     }
 }

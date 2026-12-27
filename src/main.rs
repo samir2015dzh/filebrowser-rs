@@ -9,6 +9,7 @@ mod index;
 mod jobs;
 mod totp;
 mod transfer;
+mod upload;
 mod zip;
 
 use std::io::{Read, Write};
@@ -149,7 +150,16 @@ fn serve() -> Fallible<()> {
     let secret = db.secret().map_err(|e| e.1)?;
     let every = (minutes > 0).then(|| Duration::from_secs(minutes * 60));
     let index = index::Index::start(fs.clone(), &root, data.join("index.bin"), exclude, every);
-    let app = Arc::new(api::App { fs, db, index, jobs: jobs::Jobs::new(), throttle: Default::default(), guard, secret });
+    let app = Arc::new(api::App {
+        fs,
+        db,
+        index,
+        jobs: jobs::Jobs::new(),
+        throttle: Default::default(),
+        uploads: upload::Uploads::new(),
+        guard,
+        secret,
+    });
 
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

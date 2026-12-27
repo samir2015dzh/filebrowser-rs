@@ -5,6 +5,7 @@ use crate::fsops::{self, Conflict, Fs, display, rel};
 use crate::guard::{Client, Guard};
 use crate::index::{self, Index};
 use crate::jobs::{Jobs, View};
+use crate::upload::{self, Progress, Spec, Uploads};
 use crate::{totp, transfer};
 use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path as UrlPath, Query, Request, State};
@@ -29,6 +30,7 @@ pub struct App {
     pub index: Arc<Index>,
     pub jobs: Jobs,
     pub throttle: Throttle,
+    pub uploads: Uploads,
     pub guard: Guard,
     pub secret: String,
 }
@@ -56,6 +58,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/file", get(file))
         .route("/zip", get(zip))
         .route("/upload", put(upload).layer(DefaultBodyLimit::disable()))
+        .route("/upload/part", post(start_upload).put(upload_part).delete(cancel_upload).layer(DefaultBodyLimit::disable()))
         .route("/mkdir", post(mkdir))
         .route("/rename", post(rename))
         .route("/transfer", post(transfer_items))
@@ -70,6 +73,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/public/{token}/file", get(public_file))
         .route("/public/{token}/zip", get(public_zip))
         .route("/public/{token}/upload", put(public_upload).layer(DefaultBodyLimit::disable()))
+        .route(
+            "/public/{token}/upload/part",
+            post(public_start_upload).put(public_upload_part).delete(public_cancel_upload).layer(DefaultBodyLimit::disable()),
+        )
         .fallback(|| async { err::<()>(StatusCode::NOT_FOUND, "接口不存在") })
         .layer(middleware::from_fn(guard));
     Router::new()
@@ -471,15 +478,108 @@ struct UploadQ {
     #[serde(default = "fail")]
     conflict: Conflict,
     mtime: Option<i64>,
+    size: Option<u64>,
+    #[serde(default)]
+    offset: u64,
+    /// Keeps the uploads of a share's visitors apart.
+    #[serde(default)]
+    key: String,
+    /// Made up by the client for each upload and repeated when it retries, so that a retry finds out
+    /// if the upload had succeeded but the reply was lost.
+    #[serde(default)]
+    attempt: String,
 }
 fn fail() -> Conflict {
     Conflict::Fail
 }
 
-async fn upload(State(app): Ctx, _: User, Query(q): Query<UploadQ>, body: Body) -> Ok_ {
-    let p = transfer::receive(&app.fs, rel(&q.path)?, q.conflict, q.mtime, body).await?;
-    app.index.refresh(&index::parent(&p));
-    Ok(Json(json!({ "path": display(&p) })))
+/// Where an uploader may write: everywhere, or into a share.
+struct Dest {
+    fs: Fs,
+    /// `fs` as seen from the root.
+    base: PathBuf,
+    spec: Spec,
+}
+
+fn own_dest(app: &App, user: &User, q: &UploadQ) -> Result<Dest> {
+    let spec =
+        Spec { scope: format!("user {}", user.id), path: rel(&q.path)?, size: q.size.unwrap_or(0), mtime: q.mtime, conflict: q.conflict };
+    Ok(Dest { fs: app.fs.clone(), base: ".".into(), spec })
+}
+
+fn shared_dest(app: &App, token: &str, headers: &HeaderMap, q: &UploadQ) -> Result<Dest> {
+    let s = open_share(app, token, headers)?;
+    if !s.upload {
+        return err(StatusCode::FORBIDDEN, "这个分享不允许上传");
+    }
+    // Visitors can add files but never replace one.
+    let spec = Spec {
+        scope: format!("share {token} {}", q.key),
+        path: rel(&q.path)?,
+        size: q.size.unwrap_or(0),
+        mtime: q.mtime,
+        conflict: Conflict::Rename,
+    };
+    Ok(Dest { fs: shared_dir(app, &s)?, base: rel(&s.path)?, spec })
+}
+
+impl Dest {
+    fn reply(&self, app: &App, p: Progress) -> Ok_ {
+        Ok(Json(match p {
+            Progress::At(n) => json!({ "offset": n }),
+            Progress::Whole => json!({ "whole": true }),
+            Progress::Done(p) => {
+                app.index.refresh(&self.base.join(index::parent(&p)));
+                json!({ "path": display(&p) })
+            }
+        }))
+    }
+
+    async fn whole(self, app: &App, q: UploadQ, body: Body) -> Ok_ {
+        if let Some(p) = app.uploads.finished(&self.spec, &q.attempt) {
+            return self.reply(app, Progress::Done(p));
+        }
+        let p = transfer::receive(&self.fs, &self.spec.path, self.spec.conflict, self.spec.mtime, body).await?;
+        app.uploads.finish(&self.spec, &q.attempt, &p);
+        self.reply(app, Progress::Done(p))
+    }
+
+    fn start(self, app: &App, q: UploadQ) -> Ok_ {
+        upload::size(q.size)?;
+        let p = match app.uploads.finished(&self.spec, &q.attempt) {
+            Some(p) => Progress::Done(p),
+            None => app.uploads.start(&self.fs, &self.spec)?,
+        };
+        self.reply(app, p)
+    }
+
+    async fn part(self, app: &App, q: UploadQ, body: Body) -> Ok_ {
+        upload::size(q.size)?;
+        let p = app.uploads.part(&self.fs, &self.spec, &q.attempt, q.offset, body).await?;
+        self.reply(app, p)
+    }
+
+    async fn cancel(self, app: &App, q: UploadQ) -> Ok_ {
+        upload::size(q.size)?;
+        app.uploads.cancel(&self.fs, &self.spec).await?;
+        ok()
+    }
+}
+
+async fn upload(State(app): Ctx, u: User, Query(q): Query<UploadQ>, body: Body) -> Ok_ {
+    own_dest(&app, &u, &q)?.whole(&app, q, body).await
+}
+
+async fn start_upload(State(app): Ctx, u: User, Query(q): Query<UploadQ>) -> Ok_ {
+    own_dest(&app, &u, &q)?.start(&app, q)
+}
+
+async fn upload_part(State(app): Ctx, u: User, Query(q): Query<UploadQ>, body: Body) -> Ok_ {
+    own_dest(&app, &u, &q)?.part(&app, q, body).await
+}
+
+async fn cancel_upload(State(app): Ctx, u: User, Query(q): Query<UploadQ>) -> Ok_ {
+    own_dest(&app, &u, &q)?.cancel(&app, q).await
 }
 
 async fn mkdir(State(app): Ctx, _: User, Json(q): Json<PathQ>) -> Ok_ {
@@ -755,13 +855,18 @@ async fn public_zip(State(app): Ctx, UrlPath(token): UrlPath<String>, headers: H
     send_zip(&shared_dir(&app, &s)?, q, &label(Path::new(&s.path)))
 }
 
-async fn public_upload(State(app): Ctx, UrlPath(token): UrlPath<String>, headers: HeaderMap, Query(q): Query<UploadQ>, body: Body) -> Ok_ {
-    let s = open_share(&app, &token, &headers)?;
-    if !s.upload {
-        return err(StatusCode::FORBIDDEN, "这个分享不允许上传");
-    }
-    // Visitors can add files but never replace one.
-    let p = transfer::receive(&shared_dir(&app, &s)?, rel(&q.path)?, Conflict::Rename, q.mtime, body).await?;
-    app.index.refresh(&rel(&s.path)?.join(index::parent(&p)));
-    Ok(Json(json!({ "path": display(&p) })))
+async fn public_upload(State(app): Ctx, UrlPath(t): UrlPath<String>, h: HeaderMap, Query(q): Query<UploadQ>, body: Body) -> Ok_ {
+    shared_dest(&app, &t, &h, &q)?.whole(&app, q, body).await
+}
+
+async fn public_start_upload(State(app): Ctx, UrlPath(t): UrlPath<String>, h: HeaderMap, Query(q): Query<UploadQ>) -> Ok_ {
+    shared_dest(&app, &t, &h, &q)?.start(&app, q)
+}
+
+async fn public_upload_part(State(app): Ctx, UrlPath(t): UrlPath<String>, h: HeaderMap, Query(q): Query<UploadQ>, body: Body) -> Ok_ {
+    shared_dest(&app, &t, &h, &q)?.part(&app, q, body).await
+}
+
+async fn public_cancel_upload(State(app): Ctx, UrlPath(t): UrlPath<String>, h: HeaderMap, Query(q): Query<UploadQ>) -> Ok_ {
+    shared_dest(&app, &t, &h, &q)?.cancel(&app, q).await
 }
