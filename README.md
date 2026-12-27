@@ -52,3 +52,7 @@ nginx 还要设置 `client_max_body_size 0` 和 `proxy_request_buffering off`，
 cargo test
 cargo build && python3 tests/e2e.py target/debug/filebrowser-rs
 ```
+
+## 许可证
+
+[MIT](LICENSE)
