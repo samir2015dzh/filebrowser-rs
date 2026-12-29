@@ -1,13 +1,13 @@
 use crate::auth::now;
 use crate::error::Result;
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Params, Row, params};
 use serde::Serialize;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::Mutex;
 
 pub struct Db(Mutex<Connection>);
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Clone)]
 pub struct User {
     pub id: i64,
     pub name: String,
@@ -16,7 +16,7 @@ pub struct User {
     pub totp: bool,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Clone)]
 pub struct Share {
     pub token: String,
     pub path: String,
@@ -35,29 +35,20 @@ pub struct Ban {
     pub until: i64,
 }
 
-fn share(r: &Row) -> rusqlite::Result<Share> {
-    let hash: Option<String> = r.get(2)?;
-    Ok(Share {
-        token: r.get(0)?,
-        path: r.get(1)?,
-        has_password: hash.is_some(),
-        hash,
-        expires: r.get(3)?,
-        upload: r.get(4)?,
-        created: r.get(5)?,
-    })
-}
-
+const USER: &str = "SELECT u.id, u.name, u.admin, u.totp IS NOT NULL, u.hash FROM users u";
 fn user(r: &Row) -> rusqlite::Result<User> {
     Ok(User { id: r.get(0)?, name: r.get(1)?, admin: r.get(2)?, totp: r.get(3)? })
 }
 
-fn last_admin(c: &Connection, id: i64) -> rusqlite::Result<bool> {
-    let sql = "SELECT admin AND (SELECT count(*) FROM users WHERE admin) = 1 FROM users WHERE id = ?1";
-    Ok(c.query_row(sql, [id], |r| r.get(0)).optional()?.unwrap_or(false))
+const SHARE: &str = "SELECT token, path, hash, expires, upload, created FROM shares";
+fn share(r: &Row) -> rusqlite::Result<Share> {
+    let hash: Option<String> = r.get(2)?;
+    let has_password = hash.is_some();
+    Ok(Share { token: r.get(0)?, path: r.get(1)?, hash, has_password, expires: r.get(3)?, upload: r.get(4)?, created: r.get(5)? })
 }
 
-const SHARE: &str = "SELECT token, path, hash, expires, upload, created FROM shares";
+/// Matches user ?1 unless that is the only admin.
+const NOT_LAST_ADMIN: &str = "id = ?1 AND NOT (admin AND (SELECT count(*) FROM users WHERE admin) = 1)";
 
 impl Db {
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
@@ -77,169 +68,149 @@ impl Db {
         )?;
         // Added after 0.1.0. `totp_step` is the last step a code was accepted for, so that none works twice.
         for (name, kind) in [("totp", "TEXT"), ("totp_step", "INTEGER NOT NULL DEFAULT 0")] {
-            let known: bool = c.query_row("SELECT count(*) > 0 FROM pragma_table_info('users') WHERE name = ?1", [name], |r| r.get(0))?;
-            if !known {
+            if !c.prepare("SELECT 1 FROM pragma_table_info('users') WHERE name = ?1")?.exists([name])? {
                 c.execute_batch(&format!("ALTER TABLE users ADD COLUMN {name} {kind}"))?;
             }
         }
         Ok(Self(Mutex::new(c)))
     }
 
-    fn c(&self) -> MutexGuard<'_, Connection> {
-        self.0.lock().unwrap()
+    /// Runs one statement and returns how many rows it changed.
+    fn run(&self, sql: &str, p: impl Params) -> Result<usize> {
+        Ok(self.0.lock().unwrap().prepare_cached(sql)?.execute(p)?)
+    }
+
+    fn one<T>(&self, sql: &str, p: impl Params, f: fn(&Row) -> rusqlite::Result<T>) -> Result<Option<T>> {
+        Ok(self.0.lock().unwrap().prepare_cached(sql)?.query_row(p, f).optional()?)
+    }
+
+    fn all<T>(&self, sql: &str, p: impl Params, f: fn(&Row) -> rusqlite::Result<T>) -> Result<Vec<T>> {
+        Ok(self.0.lock().unwrap().prepare_cached(sql)?.query_map(p, f)?.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Server secret, created on first use.
     pub fn secret(&self) -> Result<String> {
-        let c = self.c();
-        let fresh = crate::auth::hex(&crate::auth::random_bytes::<32>());
-        c.execute("INSERT OR IGNORE INTO meta VALUES('secret', ?1)", [fresh])?;
-        Ok(c.query_row("SELECT value FROM meta WHERE key = 'secret'", [], |r| r.get(0))?)
+        self.run("INSERT OR IGNORE INTO meta VALUES('secret', ?1)", [crate::auth::hex(&crate::auth::random_bytes::<32>())])?;
+        Ok(self.one("SELECT value FROM meta WHERE key = 'secret'", [], |r| r.get(0))?.unwrap_or_default())
     }
 
     pub fn users(&self) -> Result<Vec<User>> {
-        let c = self.c();
-        let mut q = c.prepare("SELECT id, name, admin, totp IS NOT NULL FROM users ORDER BY name")?;
-        Ok(q.query_map([], user)?.collect::<rusqlite::Result<_>>()?)
+        self.all(&format!("{USER} ORDER BY name"), [], user)
     }
 
     /// False if the name is taken.
     pub fn add_user(&self, name: &str, hash: &str, admin: bool) -> Result<bool> {
-        Ok(self.c().execute("INSERT OR IGNORE INTO users(name, hash, admin) VALUES(?1, ?2, ?3)", params![name, hash, admin])? > 0)
+        Ok(self.run("INSERT OR IGNORE INTO users(name, hash, admin) VALUES(?1, ?2, ?3)", params![name, hash, admin])? > 0)
     }
 
     /// False if this is the last admin.
     pub fn delete_user(&self, id: i64) -> Result<bool> {
-        let c = self.c();
-        let last = last_admin(&c, id)?;
-        if !last {
-            c.execute("DELETE FROM users WHERE id = ?1", [id])?;
-        }
-        Ok(!last)
+        Ok(self.run(&format!("DELETE FROM users WHERE {NOT_LAST_ADMIN}"), [id])? > 0)
     }
 
     /// False if this would leave no admin.
     pub fn set_admin(&self, id: i64, admin: bool) -> Result<bool> {
-        let c = self.c();
-        let last = !admin && last_admin(&c, id)?;
-        if !last {
-            c.execute("UPDATE users SET admin = ?2 WHERE id = ?1", params![id, admin])?;
-        }
-        Ok(!last)
+        Ok(self.run(&format!("UPDATE users SET admin = ?2 WHERE {NOT_LAST_ADMIN} OR id = ?1 AND ?2"), params![id, admin])? > 0)
     }
 
     /// False if the name is taken.
     pub fn rename_user(&self, id: i64, name: &str) -> Result<bool> {
-        Ok(self.c().execute("UPDATE OR IGNORE users SET name = ?2 WHERE id = ?1", params![id, name])? > 0)
+        Ok(self.run("UPDATE OR IGNORE users SET name = ?2 WHERE id = ?1", params![id, name])? > 0)
     }
 
+    /// A user and their password hash.
     pub fn credentials(&self, name: &str) -> Result<Option<(User, String)>> {
-        let sql = "SELECT id, name, admin, totp IS NOT NULL, hash FROM users WHERE name = ?1";
-        Ok(self.c().query_row(sql, [name], |r| Ok((user(r)?, r.get(4)?))).optional()?)
+        self.one(&format!("{USER} WHERE u.name = ?1"), [name], |r| Ok((user(r)?, r.get(4)?)))
     }
 
     pub fn totp(&self, id: i64) -> Result<Option<String>> {
-        Ok(self.c().query_row("SELECT totp FROM users WHERE id = ?1", [id], |r| r.get(0)).optional()?.flatten())
+        Ok(self.one("SELECT totp FROM users WHERE id = ?1", [id], |r| r.get(0))?.flatten())
     }
 
     /// Turns two-step verification on or off, and signs the user out everywhere except in session `keep`.
     pub fn set_totp(&self, id: i64, secret: Option<&str>, step: i64, keep: &str) -> Result<()> {
-        let c = self.c();
-        c.execute("UPDATE users SET totp = ?2, totp_step = ?3 WHERE id = ?1", params![id, secret, step])?;
-        c.execute("DELETE FROM sessions WHERE user = ?1 AND token <> ?2", params![id, keep])?;
+        self.run("UPDATE users SET totp = ?2, totp_step = ?3 WHERE id = ?1", params![id, secret, step])?;
+        self.run("DELETE FROM sessions WHERE user = ?1 AND token <> ?2", params![id, keep])?;
         Ok(())
     }
 
     /// False if a code for this step or a later one was already used.
     pub fn use_totp(&self, id: i64, step: i64) -> Result<bool> {
-        Ok(self.c().execute("UPDATE users SET totp_step = ?2 WHERE id = ?1 AND totp_step < ?2", [id, step])? > 0)
+        Ok(self.run("UPDATE users SET totp_step = ?2 WHERE id = ?1 AND totp_step < ?2", [id, step])? > 0)
     }
 
     /// Also signs the user out everywhere. False if there is no such user.
     pub fn set_password(&self, name: &str, hash: &str) -> Result<bool> {
-        let c = self.c();
-        c.execute("DELETE FROM sessions WHERE user = (SELECT id FROM users WHERE name = ?1)", [name])?;
-        Ok(c.execute("UPDATE users SET hash = ?2 WHERE name = ?1", [name, hash])? > 0)
+        let known = self.run("UPDATE users SET hash = ?2 WHERE name = ?1", [name, hash])? > 0;
+        self.run("DELETE FROM sessions WHERE user = (SELECT id FROM users WHERE name = ?1)", [name])?;
+        Ok(known)
     }
 
     pub fn add_session(&self, token_hash: &str, user: i64, expires: i64) -> Result<()> {
-        let c = self.c();
-        c.execute("DELETE FROM sessions WHERE expires < ?1", [now()])?;
-        c.execute("INSERT INTO sessions VALUES(?1, ?2, ?3)", params![token_hash, user, expires])?;
-        Ok(())
+        self.run("DELETE FROM sessions WHERE expires < ?1", [now()])?;
+        self.run("INSERT INTO sessions VALUES(?1, ?2, ?3)", params![token_hash, user, expires]).map(drop)
     }
 
     pub fn session(&self, token_hash: &str) -> Result<Option<User>> {
-        let sql = "SELECT u.id, u.name, u.admin, u.totp IS NOT NULL FROM sessions s JOIN users u ON u.id = s.user
-                   WHERE s.token = ?1 AND s.expires > ?2";
-        Ok(self.c().query_row(sql, params![token_hash, now()], user).optional()?)
+        self.one(
+            &format!("{USER} JOIN sessions s ON u.id = s.user WHERE s.token = ?1 AND s.expires > ?2"),
+            params![token_hash, now()],
+            user,
+        )
     }
 
     pub fn delete_session(&self, token_hash: &str) -> Result<()> {
-        self.c().execute("DELETE FROM sessions WHERE token = ?1", [token_hash])?;
-        Ok(())
+        self.run("DELETE FROM sessions WHERE token = ?1", [token_hash]).map(drop)
     }
 
     pub fn ban(&self, ip: &str, until: i64) -> Result<()> {
-        let c = self.c();
-        c.execute("DELETE FROM bans WHERE until <= ?1", [now()])?;
-        c.execute("INSERT OR REPLACE INTO bans VALUES(?1, ?2, ?3)", params![ip, now(), until])?;
-        Ok(())
+        self.run("DELETE FROM bans WHERE until <= ?1", [now()])?;
+        self.run("INSERT OR REPLACE INTO bans VALUES(?1, ?2, ?3)", params![ip, now(), until]).map(drop)
     }
 
     /// When the ban on `ip` ends, if there is one.
     pub fn banned(&self, ip: &str) -> Result<Option<i64>> {
-        Ok(self.c().query_row("SELECT until FROM bans WHERE ip = ?1 AND until > ?2", params![ip, now()], |r| r.get(0)).optional()?)
+        self.one("SELECT until FROM bans WHERE ip = ?1 AND until > ?2", params![ip, now()], |r| r.get(0))
     }
 
     pub fn bans(&self) -> Result<Vec<Ban>> {
-        let c = self.c();
-        let mut q = c.prepare("SELECT ip, created, until FROM bans WHERE until > ?1 ORDER BY created DESC LIMIT 500")?;
-        Ok(q.query_map([now()], |r| Ok(Ban { ip: r.get(0)?, created: r.get(1)?, until: r.get(2)? }))?.collect::<rusqlite::Result<_>>()?)
+        let sql = "SELECT ip, created, until FROM bans WHERE until > ?1 ORDER BY created DESC LIMIT 500";
+        self.all(sql, [now()], |r| Ok(Ban { ip: r.get(0)?, created: r.get(1)?, until: r.get(2)? }))
     }
 
     /// Lifts one ban, or all. Returns how many there were.
     pub fn unban(&self, ip: Option<&str>) -> Result<usize> {
-        Ok(self.c().execute("DELETE FROM bans WHERE ?1 IS NULL OR ip = ?1", [ip])?)
+        self.run("DELETE FROM bans WHERE ?1 IS NULL OR ip = ?1", [ip])
     }
 
     pub fn shares(&self) -> Result<Vec<Share>> {
-        let c = self.c();
-        let mut q = c.prepare(&format!("{SHARE} ORDER BY created DESC"))?;
-        Ok(q.query_map([], share)?.collect::<rusqlite::Result<_>>()?)
+        self.all(&format!("{SHARE} ORDER BY created DESC"), [], share)
     }
 
+    /// A share that has not expired.
     pub fn share(&self, token: &str) -> Result<Option<Share>> {
-        Ok(self.c().query_row(&format!("{SHARE} WHERE token = ?1"), [token], share).optional()?)
+        self.one(&format!("{SHARE} WHERE token = ?1 AND (expires IS NULL OR expires > ?2)"), params![token, now()], share)
     }
 
     pub fn add_share(&self, s: &Share) -> Result<()> {
-        self.c().execute(
-            "INSERT INTO shares(token, path, hash, expires, upload, created) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-            params![s.token, s.path, s.hash, s.expires, s.upload, s.created],
-        )?;
-        Ok(())
+        let sql = "INSERT INTO shares(token, path, hash, expires, upload, created) VALUES(?1, ?2, ?3, ?4, ?5, ?6)";
+        self.run(sql, params![s.token, s.path, s.hash, s.expires, s.upload, s.created]).map(drop)
     }
 
     pub fn delete_share(&self, token: &str) -> Result<()> {
-        self.c().execute("DELETE FROM shares WHERE token = ?1", [token])?;
-        Ok(())
+        self.run("DELETE FROM shares WHERE token = ?1", [token]).map(drop)
     }
 
     /// Shares follow a renamed or moved item, including shares of things inside it.
     pub fn move_shares(&self, from: &str, to: &str) -> Result<()> {
-        self.c().execute(
-            "UPDATE shares SET path = ?2 || substr(path, length(?1) + 1)
-             WHERE path = ?1 OR substr(path, 1, length(?1) + 1) = ?1 || '/'",
-            [from, to],
-        )?;
-        Ok(())
+        let sql =
+            "UPDATE shares SET path = ?2 || substr(path, length(?1) + 1) WHERE path = ?1 OR substr(path, 1, length(?1) + 1) = ?1 || '/'";
+        self.run(sql, [from, to]).map(drop)
     }
 
     /// Shares of a deleted item go too; a later file at the same path must not become public.
     pub fn delete_shares_under(&self, path: &str) -> Result<()> {
-        self.c().execute("DELETE FROM shares WHERE path = ?1 OR substr(path, 1, length(?1) + 1) = ?1 || '/'", [path])?;
-        Ok(())
+        self.run("DELETE FROM shares WHERE path = ?1 OR substr(path, 1, length(?1) + 1) = ?1 || '/'", [path]).map(drop)
     }
 }
 

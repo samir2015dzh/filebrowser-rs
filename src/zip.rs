@@ -1,13 +1,21 @@
 //! Streaming ZIP writer. Entries are stored, not compressed: media does not compress, and this
 //! needs no memory or temporary file. ZIP64 records are written where sizes require them.
+//!
+//! The `zip` crate can stream too, but then leaves sizes out of the headers before stored data, and
+//! programs that unpack while reading cannot tell where such a file ends.
 
 use crate::cache::Uncached;
-use crate::fsops::{PART_PREFIX, read_in};
+use crate::fsops::{names, read_in};
 use cap_std::fs::{Dir, MetadataExt};
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 
 const MAX32: u64 = 0xFFFF_FFFF;
+
+/// Concatenates integers in little-endian order.
+macro_rules! le {
+    ($($v:expr),* $(,)?) => { [$(&$v.to_le_bytes()[..]),*].concat() };
+}
 
 struct Record {
     name: String,
@@ -15,13 +23,21 @@ struct Record {
     size: u64,
     offset: u64,
     time: u32,
-    dir: bool,
 }
 
 pub struct Zip<W> {
     out: W,
     pos: u64,
     records: Vec<Record>,
+}
+
+/// General flags: names are UTF-8; for files the checksum follows the data.
+fn flags(name: &str) -> u16 {
+    if name.ends_with('/') { 0x0800 } else { 0x0808 }
+}
+
+fn clip(v: u64) -> u32 {
+    v.min(MAX32) as u32
 }
 
 /// DOS date and time in UTC, packed as time | date << 16.
@@ -54,64 +70,33 @@ impl<W: Write> Zip<W> {
         self.out.write_all(b)
     }
 
-    fn entry(&mut self, name: String, dir: bool, size: u64, mtime: i64, mut data: impl Read) -> io::Result<()> {
-        if name.len() > 0xFFFF {
-            return Err(io::ErrorKind::InvalidFilename.into());
-        }
-        let offset = self.pos;
-        let time = dos_time(mtime);
-        let big = size >= MAX32;
-        let mut h = Vec::with_capacity(64 + name.len());
-        h.extend(0x0403_4b50u32.to_le_bytes());
-        h.extend((if big { 45u16 } else { 20 }).to_le_bytes());
-        // UTF-8 names; for files the CRC follows the data.
-        h.extend((if dir { 0x0800u16 } else { 0x0808 }).to_le_bytes());
-        h.extend(0u16.to_le_bytes());
-        h.extend(time.to_le_bytes());
-        h.extend(0u32.to_le_bytes());
-        let short = if big { u32::MAX } else { size as u32 };
-        h.extend(short.to_le_bytes());
-        h.extend(short.to_le_bytes());
-        h.extend((name.len() as u16).to_le_bytes());
-        h.extend((if big { 20u16 } else { 0 }).to_le_bytes());
-        h.extend(name.as_bytes());
-        if big {
-            h.extend(1u16.to_le_bytes());
-            h.extend(16u16.to_le_bytes());
-            h.extend(size.to_le_bytes());
-            h.extend(size.to_le_bytes());
-        }
-        self.put(&h)?;
+    /// Writes one entry; a directory's name ends with '/'.
+    fn entry(&mut self, name: String, size: u64, mtime: i64, mut data: impl Read) -> io::Result<()> {
+        let Ok(name_len) = u16::try_from(name.len()) else { return Err(io::ErrorKind::InvalidFilename.into()) };
+        let (offset, time, big) = (self.pos, dos_time(mtime), size >= MAX32);
+        let (version, extra) = if big { (45u16, le!(1u16, 16u16, size, size)) } else { (20, vec![]) };
+        self.put(&le!(0x0403_4b50u32, version, flags(&name), 0u16, time, 0u32, clip(size), clip(size), name_len, extra.len() as u16))?;
+        self.put(name.as_bytes())?;
+        self.put(&extra)?;
         let mut crc = crc32fast::Hasher::new();
-        if !dir {
-            let mut buf = vec![0u8; 256 << 10];
-            let mut left = size;
-            while left > 0 {
-                let want = left.min(buf.len() as u64) as usize;
-                let n = data.read(&mut buf[..want])?;
-                if n == 0 {
-                    return Err(io::Error::other("文件在打包时变短了"));
-                }
-                crc.update(&buf[..n]);
-                self.put(&buf[..n])?;
-                left -= n as u64;
+        let mut buf = vec![0u8; size.min(256 << 10) as usize];
+        let mut left = size;
+        while left > 0 {
+            let want = left.min(buf.len() as u64) as usize;
+            let n = data.read(&mut buf[..want])?;
+            if n == 0 {
+                return Err(io::Error::other("文件在打包时变短了"));
             }
+            crc.update(&buf[..n]);
+            self.put(&buf[..n])?;
+            left -= n as u64;
         }
         let crc = crc.finalize();
-        if !dir {
-            let mut d = Vec::with_capacity(24);
-            d.extend(0x0807_4b50u32.to_le_bytes());
-            d.extend(crc.to_le_bytes());
-            if big {
-                d.extend(size.to_le_bytes());
-                d.extend(size.to_le_bytes());
-            } else {
-                d.extend((size as u32).to_le_bytes());
-                d.extend((size as u32).to_le_bytes());
-            }
-            self.put(&d)?;
+        if !name.ends_with('/') {
+            let sizes = if big { le!(size, size) } else { le!(clip(size), clip(size)) };
+            self.put(&[le!(0x0807_4b50u32, crc), sizes].concat())?;
         }
-        self.records.push(Record { name, crc, size, offset, time, dir });
+        self.records.push(Record { name, crc, size, offset, time });
         Ok(())
     }
 
@@ -121,16 +106,15 @@ impl<W: Write> Zip<W> {
         let label = format!("{prefix}{}", name.to_string_lossy());
         if m.is_file() {
             let (f, m) = read_in(parent, name)?;
-            return self.entry(label, false, m.len(), m.mtime(), Uncached::new(f, 0));
+            return self.entry(label, m.len(), m.mtime(), Uncached::new(f, 0));
         }
         if !m.is_dir() {
             return Ok(());
         }
         let label = label + "/";
-        self.entry(label.clone(), true, 0, m.mtime(), io::empty())?;
+        self.entry(label.clone(), 0, m.mtime(), io::empty())?;
         let d = parent.open_dir(name)?;
-        let mut names = d.entries()?.map(|e| e.map(|e| e.file_name())).collect::<io::Result<Vec<_>>>()?;
-        names.retain(|n| !n.to_string_lossy().starts_with(PART_PREFIX));
+        let mut names = names(&d)?;
         names.sort();
         names.iter().try_for_each(|n| self.add(&d, n, &label))
     }
@@ -139,70 +123,24 @@ impl<W: Write> Zip<W> {
         let start = self.pos;
         let records = std::mem::take(&mut self.records);
         for r in &records {
-            let mut extra = Vec::new();
-            let mut clip = |v: u64| {
-                if v >= MAX32 {
-                    extra.extend(v.to_le_bytes());
-                    u32::MAX
-                } else {
-                    v as u32
-                }
-            };
-            let (size, packed, offset) = (clip(r.size), clip(r.size), clip(r.offset));
-            let extra_len = if extra.is_empty() { 0 } else { extra.len() as u16 + 4 };
-            let mut h = Vec::with_capacity(80 + r.name.len());
-            h.extend(0x0201_4b50u32.to_le_bytes());
-            // Made on Unix, so the mode below is honoured.
-            h.extend((3u16 << 8 | 45).to_le_bytes());
-            h.extend((if extra_len > 0 { 45u16 } else { 20 }).to_le_bytes());
-            h.extend((if r.dir { 0x0800u16 } else { 0x0808 }).to_le_bytes());
-            h.extend(0u16.to_le_bytes());
-            h.extend(r.time.to_le_bytes());
-            h.extend(r.crc.to_le_bytes());
-            h.extend(packed.to_le_bytes());
-            h.extend(size.to_le_bytes());
-            h.extend((r.name.len() as u16).to_le_bytes());
-            h.extend(extra_len.to_le_bytes());
-            h.extend([0u8; 6]);
-            let mode: u32 = if r.dir { 0o040755 << 16 | 0x10 } else { 0o100644 << 16 };
-            h.extend(mode.to_le_bytes());
-            h.extend(offset.to_le_bytes());
-            h.extend(r.name.as_bytes());
-            if extra_len > 0 {
-                h.extend(1u16.to_le_bytes());
-                h.extend((extra.len() as u16).to_le_bytes());
-                h.extend(&extra);
-            }
-            self.put(&h)?;
+            let large: Vec<u8> = [r.size, r.size, r.offset].iter().filter(|v| **v >= MAX32).flat_map(|v| v.to_le_bytes()).collect();
+            let extra = if large.is_empty() { vec![] } else { [le!(1u16, large.len() as u16), large].concat() };
+            let mode: u32 = if r.name.ends_with('/') { 0o040755 << 16 | 0x10 } else { 0o100644 << 16 };
+            // Made on Unix, so the mode is honoured.
+            let made_by = 3u16 << 8 | 45;
+            let version = if extra.is_empty() { 20u16 } else { 45 };
+            self.put(&le!(0x0201_4b50u32, made_by, version, flags(&r.name), 0u16, r.time, r.crc, clip(r.size), clip(r.size)))?;
+            self.put(&le!(r.name.len() as u16, extra.len() as u16, 0u16, 0u16, 0u16, mode, clip(r.offset)))?;
+            self.put(r.name.as_bytes())?;
+            self.put(&extra)?;
         }
-        let (count, size) = (records.len() as u64, self.pos - start);
+        let (count, size, end) = (records.len() as u64, self.pos - start, self.pos);
         if count >= 0xFFFF || size >= MAX32 || start >= MAX32 {
-            let at = self.pos;
-            let mut e = Vec::with_capacity(76);
-            e.extend(0x0606_4b50u32.to_le_bytes());
-            e.extend(44u64.to_le_bytes());
-            e.extend((3u16 << 8 | 45).to_le_bytes());
-            e.extend(45u16.to_le_bytes());
-            e.extend([0u8; 8]);
-            for v in [count, count, size, start] {
-                e.extend(v.to_le_bytes());
-            }
-            e.extend(0x0706_4b50u32.to_le_bytes());
-            e.extend(0u32.to_le_bytes());
-            e.extend(at.to_le_bytes());
-            e.extend(1u32.to_le_bytes());
-            self.put(&e)?;
+            self.put(&le!(0x0606_4b50u32, 44u64, 3u16 << 8 | 45, 45u16, 0u32, 0u32, count, count, size, start))?;
+            self.put(&le!(0x0706_4b50u32, 0u32, end, 1u32))?;
         }
-        let mut e = Vec::with_capacity(22);
-        e.extend(0x0605_4b50u32.to_le_bytes());
-        e.extend([0u8; 4]);
         let n = count.min(0xFFFF) as u16;
-        e.extend(n.to_le_bytes());
-        e.extend(n.to_le_bytes());
-        e.extend((size.min(MAX32) as u32).to_le_bytes());
-        e.extend((start.min(MAX32) as u32).to_le_bytes());
-        e.extend(0u16.to_le_bytes());
-        self.put(&e)?;
+        self.put(&le!(0x0605_4b50u32, 0u32, n, n, clip(size), clip(start), 0u16))?;
         self.out.flush()
     }
 }
