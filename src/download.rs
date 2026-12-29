@@ -1,20 +1,16 @@
-//! HTTP bodies: ranged downloads, streamed ZIP archives and uploads.
+//! Ranged downloads and streamed ZIP archives.
 
-use crate::cache::{Uncached, WriteBehind};
-use crate::error::{Error, Result, err};
-use crate::fsops::{self, Conflict, Fs, part_name, place};
+use crate::cache::Uncached;
+use crate::error::{Result, err};
 use crate::zip::Zip;
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use cap_std::fs::{Dir, Metadata, MetadataExt};
-use futures_util::StreamExt;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::spawn_blocking;
 
@@ -39,7 +35,7 @@ fn range(h: &str, len: u64) -> Option<std::result::Result<(u64, u64), ()>> {
     Some(if start < end { Ok((start, end - start)) } else { Err(()) })
 }
 
-pub async fn send_file(headers: &HeaderMap, mut file: File, meta: Metadata, name: &str) -> Result<Response> {
+pub fn send_file(headers: &HeaderMap, mut file: File, meta: Metadata, name: &str) -> Result<Response> {
     let len = meta.len();
     let etag = format!("\"{:x}-{:x}-{:x}\"", meta.mtime(), meta.mtime_nsec(), len);
     let get = |k| headers.get(k).and_then(|v: &HeaderValue| v.to_str().ok());
@@ -140,91 +136,6 @@ pub fn send_zip(dir: Dir, names: Vec<OsString>, label: &str) -> Result<Response>
         (header::CONTENT_DISPOSITION, attachment(&format!("{label}.zip"))),
     ];
     Ok((headers, Body::from_stream(body)).into_response())
-}
-
-/// Removes an unfinished upload, including when the client disconnects.
-struct Part {
-    dir: Dir,
-    name: Option<OsString>,
-}
-
-impl Drop for Part {
-    fn drop(&mut self) {
-        if let Some(n) = self.name.take() {
-            let _ = self.dir.remove_file(n);
-        }
-    }
-}
-
-pub struct Sink {
-    pub file: File,
-    pub pos: u64,
-    pub behind: WriteBehind,
-    /// Held for as long as the file is being written.
-    pub _guard: Option<tokio::sync::OwnedMutexGuard<()>>,
-}
-
-/// Appends a request body and makes it durable. More data than fits before `end` is an error.
-pub async fn write_body(mut sink: Sink, body: Body, end: u64) -> Result<Sink> {
-    let mut stream = body.into_data_stream();
-    let mut done = false;
-    let mut expected = sink.pos;
-    while !done {
-        let (mut batch, mut size) = (Vec::new(), 0);
-        while size < 1 << 20 {
-            match stream.next().await {
-                Some(b) => {
-                    let b = b.map_err(|_| Error(StatusCode::BAD_REQUEST, "上传中断".into()))?;
-                    size += b.len();
-                    batch.push(b);
-                }
-                None => {
-                    done = true;
-                    break;
-                }
-            }
-        }
-        expected += size as u64;
-        if expected > end {
-            return err(StatusCode::BAD_REQUEST, "数据超出文件大小");
-        }
-        sink = spawn_blocking(move || {
-            for b in batch {
-                sink.file.write_all(&b)?;
-                sink.pos += b.len() as u64;
-            }
-            sink.behind.advance(&sink.file, sink.pos);
-            if done {
-                sink.behind.finish(&sink.file)?;
-            }
-            Ok::<_, io::Error>(sink)
-        })
-        .await??;
-    }
-    Ok(sink)
-}
-
-pub fn set_mtime(file: &File, ms: Option<i64>) {
-    if let Some(ms) = ms.filter(|m| *m > 0) {
-        let _ = file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_millis(ms as u64));
-    }
-}
-
-/// Stores a request body as `path` and returns its final path. Missing directories are created.
-pub async fn receive(fs: &Fs, path: &Path, conflict: Conflict, mtime: Option<i64>, body: Body) -> Result<PathBuf> {
-    let (parent, name) = fsops::target(path)?;
-    fs.mkdir_all(&parent)?;
-    let dir = fs.dir(&parent)?;
-    fsops::check_conflict(&dir, &name, conflict)?;
-    let tmp = part_name();
-    let sink = Sink { file: fsops::create_in(&dir, &tmp)?, pos: 0, behind: WriteBehind::default(), _guard: None };
-    fsops::adopt(&dir, &tmp);
-    let mut part = Part { dir, name: Some(tmp.clone()) };
-    let sink = write_body(sink, body, u64::MAX).await?;
-    set_mtime(&sink.file, mtime);
-    let placed = place(&part.dir, &tmp, &part.dir, &name, conflict)?;
-    part.name = None;
-    Ok(fsops::join(&parent, &placed))
 }
 
 #[cfg(test)]

@@ -2,16 +2,18 @@
 //!
 //! A scan only reads directories. It never stats or opens files, so the kernel creates no inode or
 //! dentry objects for them and reads none of their data. A rescan stats each known directory and
-//! re-reads it only if its mtime changed.
+//! re-reads it only if its mtime changed. Several directories are read at a time, because most of that
+//! time is spent waiting for the disk.
 
 use crate::cache;
-use crate::fsops::{Fs, PART_PREFIX, display, readable, remove_orphan};
+use crate::fsops::{Fs, PART_PREFIX, display, mtime, readable, remove_orphan};
+use regex::bytes::{Regex, RegexBuilder};
 use rustix::fs::{AtFlags, FileType};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -35,6 +37,9 @@ struct Node {
 struct Tree {
     nodes: Vec<Option<Node>>,
     free: Vec<u32>,
+    /// How many names all `files` hold.
+    #[serde(skip)]
+    files: usize,
 }
 
 #[derive(Serialize)]
@@ -58,27 +63,55 @@ pub struct Status {
     pub at: Option<String>,
 }
 
-/// Longer than this for one directory is worth a line in the log.
-const SLOW: Duration = Duration::from_secs(5);
+/// More seconds than this for one directory are worth a line in the log.
+const SLOW: u64 = 5;
 
-enum Cmd {
-    Scan,
-    Refresh(PathBuf),
-}
+/// Directories read at the same time, and in one go before the tree is updated.
+const READERS: usize = 8;
+const ROUND: usize = 128;
 
 pub struct Index {
     tree: RwLock<Tree>,
     status: Mutex<Status>,
-    at: Mutex<PathBuf>,
-    queued: AtomicBool,
-    tx: Sender<Cmd>,
+    /// Directories being read, the longest first.
+    busy: Mutex<Vec<PathBuf>>,
+    slow: AtomicUsize,
+    /// A directory to look at again, or `None` for a full scan.
+    tx: Sender<Option<PathBuf>>,
     started: i64,
+}
+
+/// Applies `f` to every item on up to `threads` threads and returns the results in order.
+fn par<T: Sync, R: Send>(threads: usize, items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    if threads.min(items.len()) < 2 {
+        return items.iter().map(f).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut out = Vec::new();
+        while let i = next.fetch_add(1, Relaxed)
+            && let Some(item) = items.get(i)
+        {
+            out.push((i, f(item)));
+        }
+        out
+    };
+    let mut all: Vec<_> = std::thread::scope(|s| {
+        let running: Vec<_> = (0..threads.min(items.len())).map(|_| s.spawn(work)).collect();
+        running.into_iter().flat_map(|t| t.join().expect("worker thread")).collect()
+    });
+    all.sort_unstable_by_key(|(i, _)| *i);
+    all.into_iter().map(|(_, r)| r).collect()
+}
+
+fn count(files: &str) -> usize {
+    if files.is_empty() { 0 } else { files.bytes().filter(|b| *b == b'/').count() + 1 }
 }
 
 impl Tree {
     fn new() -> Self {
         let root = Node { mtime: UNREAD, ..Default::default() };
-        Self { nodes: vec![Some(root)], free: vec![] }
+        Self { nodes: vec![Some(root)], free: vec![], files: 0 }
     }
 
     fn get(&self, id: u32) -> Option<&Node> {
@@ -124,20 +157,21 @@ impl Tree {
         while let Some(id) = stack.pop() {
             if let Some(n) = self.nodes[id as usize].take() {
                 stack.extend(n.dirs.iter());
+                self.files -= count(&n.files);
                 self.free.push(id);
             }
         }
     }
 
     /// Stores a fresh listing and returns the directories that were not known before.
-    fn apply(&mut self, id: u32, mtime: i64, files: String, dirs: Vec<String>) -> Vec<u32> {
+    fn apply(&mut self, id: u32, mtime: i64, files: Box<str>, dirs: Vec<Box<str>>) -> Vec<u32> {
         let Some(node) = self.get(id) else { return vec![] };
         let mut old: HashMap<Box<str>, u32> = node.dirs.iter().filter_map(|d| Some((self.get(*d)?.name.clone(), *d))).collect();
         let mut fresh = Vec::new();
         let mut all = Vec::with_capacity(dirs.len());
         for name in dirs {
-            let child = old.remove(name.as_str()).unwrap_or_else(|| {
-                let c = self.add(Node { parent: id, name: name.into(), mtime: UNREAD, ..Default::default() });
+            let child = old.remove(&name).unwrap_or_else(|| {
+                let c = self.add(Node { parent: id, name, mtime: UNREAD, ..Default::default() });
                 fresh.push(c);
                 c
             });
@@ -145,22 +179,24 @@ impl Tree {
         }
         old.into_values().for_each(|gone| self.drop_subtree(gone));
         let node = self.nodes[id as usize].as_mut().unwrap();
+        self.files = self.files + count(&files) - count(&node.files);
         node.mtime = mtime;
-        node.files = files.into();
+        node.files = files;
         node.dirs = all.into();
         fresh
     }
 
     fn counts(&self) -> (usize, usize) {
-        let live = self.nodes.iter().flatten();
-        let files = live.clone().filter(|n| !n.files.is_empty()).map(|n| n.files.split('/').count()).sum();
-        (files, live.count() - 1)
+        (self.files, self.nodes.len() - self.free.len() - 1)
     }
 
     /// Every id must point at a live node whose parent points back; a damaged snapshot must not
     /// panic or loop later.
     fn valid(&self) -> bool {
         let live = self.nodes.iter().flatten().count();
+        if self.free.len() + live != self.nodes.len() {
+            return false;
+        }
         let mut seen = HashSet::from([ROOT]);
         let mut stack = vec![ROOT];
         while let Some(id) = stack.pop() {
@@ -172,23 +208,14 @@ impl Tree {
                 stack.push(*d);
             }
         }
-        seen.len() == live && self.free.iter().all(|f| (*f as usize) < self.nodes.len() && self.get(*f).is_none())
-    }
-}
-
-fn fold(s: &str, out: &mut String) {
-    out.clear();
-    if s.is_ascii() {
-        out.push_str(s);
-        out.make_ascii_lowercase();
-    } else {
-        out.extend(s.chars().flat_map(char::to_lowercase));
+        // Being in `seen` also rules out a free id that is listed twice.
+        seen.len() == live && self.free.iter().all(|f| (*f as usize) < self.nodes.len() && seen.insert(*f))
     }
 }
 
 struct Listing {
-    files: String,
-    dirs: Vec<String>,
+    files: Box<str>,
+    dirs: Vec<Box<str>>,
     /// Unfinished uploads or copies.
     parts: Vec<String>,
 }
@@ -218,7 +245,7 @@ fn read_names(dir: &cap_std::fs::Dir, path: &Path, exclude: &HashSet<String>) ->
             kind = FileType::from_raw_mode(st.st_mode);
         }
         if kind == FileType::Directory {
-            dirs.push(name.to_owned());
+            dirs.push(name.into());
         } else {
             if !files.is_empty() {
                 files.push('/');
@@ -226,7 +253,7 @@ fn read_names(dir: &cap_std::fs::Dir, path: &Path, exclude: &HashSet<String>) ->
             files.push_str(name);
         }
     }
-    Ok(Listing { files, dirs, parts })
+    Ok(Listing { files: files.into(), dirs, parts })
 }
 
 fn now_ns() -> i64 {
@@ -241,12 +268,12 @@ impl Index {
         let tree = load(&file, &key).unwrap_or_else(Tree::new);
         let (files, dirs) = tree.counts();
         let (tx, rx) = channel();
-        let status = Status { files, dirs, ..Default::default() };
+        let status = Status { files, dirs, scanning: true, ..Default::default() };
         let me = Arc::new(Self {
             tree: RwLock::new(tree),
             status: Mutex::new(status),
-            at: Default::default(),
-            queued: AtomicBool::new(false),
+            busy: Default::default(),
+            slow: Default::default(),
             tx,
             started: crate::auth::now(),
         });
@@ -261,138 +288,151 @@ impl Index {
     }
 
     pub fn rescan(&self) {
-        if !self.queued.swap(true, Ordering::SeqCst) {
-            let _ = self.tx.send(Cmd::Scan);
-        }
+        self.status.lock().unwrap().scanning = true;
+        let _ = self.tx.send(None);
     }
 
     /// Re-reads one directory after the app changed it.
     pub fn refresh(&self, dir: &Path) {
-        let _ = self.tx.send(Cmd::Refresh(dir.to_owned()));
+        let _ = self.tx.send(Some(dir.to_owned()));
     }
 
     pub fn status(&self) -> Status {
         let mut s = self.status.lock().unwrap().clone();
-        s.at = s.scanning.then(|| display(&self.at.lock().unwrap()));
+        s.at = self.busy.lock().unwrap().first().filter(|_| s.scanning).map(|p| display(p));
         s
     }
 
-    fn run(&self, fs: &Fs, exclude: &HashSet<String>, rx: Receiver<Cmd>, every: Option<Duration>, file: &Path, key: &str) {
-        let mut next = every.map(|e| Instant::now() + e);
+    fn run(&self, fs: &Fs, exclude: &HashSet<String>, rx: Receiver<Option<PathBuf>>, every: Option<Duration>, file: &Path, key: &str) {
+        let after = |wait: Option<Duration>| wait.and_then(|w| Instant::now().checked_add(w));
+        let mut next = after(every);
         let mut dirty = false;
         loop {
             let scan_wait = next.map_or(Duration::MAX, |n| n.saturating_duration_since(Instant::now()));
             // Changes made in the app are saved once things have been quiet for a while.
-            let wait = if dirty { scan_wait.min(Duration::from_secs(30)) } else { scan_wait };
-            let cmd = if wait == Duration::MAX { rx.recv().map_err(|_| RecvTimeoutError::Disconnected) } else { rx.recv_timeout(wait) };
-            match cmd {
-                Ok(Cmd::Refresh(dir)) => {
-                    let id = self.tree.read().unwrap().find(&dir);
-                    dirty |= self.walk(fs, exclude, id, false).0 > 0;
-                    let (files, dirs) = self.tree.read().unwrap().counts();
-                    let mut s = self.status.lock().unwrap();
-                    (s.files, s.dirs) = (files, dirs);
-                    continue;
-                }
+            let first = match rx.recv_timeout(if dirty { scan_wait.min(Duration::from_secs(30)) } else { scan_wait }) {
+                Ok(cmd) => Some(cmd),
                 Err(RecvTimeoutError::Disconnected) => return,
-                Err(RecvTimeoutError::Timeout) if next.is_none_or(|n| Instant::now() < n) => {
+                Err(RecvTimeoutError::Timeout) => None,
+            };
+            // Of many changes to a directory, such as a thousand uploads, one look at it is enough.
+            if matches!(first, Some(Some(_))) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let waiting: BTreeSet<_> = first.into_iter().chain(rx.try_iter()).collect();
+            let scan = waiting.contains(&None) || next.is_some_and(|n| Instant::now() >= n);
+            if scan {
+                self.status.lock().unwrap().scanning = true;
+                let start = Instant::now();
+                let (read, errors) = self.walk(fs, exclude, vec![ROOT], true);
+                if read > 0 || dirty {
                     self.save(file, key);
                     dirty = false;
-                    continue;
                 }
-                Ok(Cmd::Scan) | Err(RecvTimeoutError::Timeout) => {}
-            }
-            self.queued.store(false, Ordering::SeqCst);
-            self.status.lock().unwrap().scanning = true;
-            let start = Instant::now();
-            let (read, errors) = self.walk(fs, exclude, ROOT, true);
-            if read > 0 || dirty {
+                let ms = start.elapsed().as_millis() as u64;
+                // A first scan frees many temporary strings; hand that memory back.
+                #[cfg(target_env = "gnu")]
+                unsafe {
+                    libc::malloc_trim(0);
+                }
+                let (files, dirs) = self.tree.read().unwrap().counts();
+                eprintln!("index: {files} files, {dirs} dirs, read {read} dirs, {errors} errors, {ms} ms");
+                let last_scan = Some(now_ns() as u64 / 1_000_000_000);
+                *self.status.lock().unwrap() =
+                    Status { files, dirs, last_scan, last_scan_ms: ms, last_read: read, errors, ..Default::default() };
+                next = after(every);
+            } else if waiting.is_empty() {
                 self.save(file, key);
                 dirty = false;
+            } else {
+                let ids: BTreeSet<_> = {
+                    let t = self.tree.read().unwrap();
+                    waiting.iter().flatten().map(|d| t.find(d)).collect()
+                };
+                dirty |= self.walk(fs, exclude, ids.into_iter().collect(), false).0 > 0;
+                let mut s = self.status.lock().unwrap();
+                (s.files, s.dirs) = self.tree.read().unwrap().counts();
             }
-            let (files, dirs) = self.tree.read().unwrap().counts();
-            let ms = start.elapsed().as_millis() as u64;
-            // A first scan frees many temporary strings; hand that memory back.
-            #[cfg(target_env = "gnu")]
-            unsafe {
-                libc::malloc_trim(0);
-            }
-            *self.status.lock().unwrap() = Status {
-                scanning: false,
-                files,
-                dirs,
-                last_scan: Some(now_ns() as u64 / 1_000_000_000),
-                last_scan_ms: ms,
-                last_read: read,
-                errors,
-                at: None,
-            };
-            eprintln!("index: {files} files, {dirs} dirs, read {read} dirs, {errors} errors, {ms} ms");
-            next = every.map(|e| Instant::now() + e);
         }
     }
 
-    /// Brings `start` up to date. A full walk also checks everything below it; otherwise only
-    /// directories that are new to the index are followed.
-    fn walk(&self, fs: &Fs, exclude: &HashSet<String>, start: u32, full: bool) -> (usize, usize) {
-        let (mut read, mut errors, mut slow) = (0, 0, 0);
-        let mut stack = vec![start];
-        while let Some(id) = stack.pop() {
-            let (path, known) = {
+    /// Runs `f`, which looks at the directory `path`, so that a slow one can be noticed.
+    fn watch<T>(&self, path: &Path, f: impl FnOnce() -> T) -> T {
+        self.busy.lock().unwrap().push(path.to_owned());
+        let begun = Instant::now();
+        let result = f();
+        self.busy.lock().unwrap().retain(|p| p != path);
+        let s = begun.elapsed().as_secs();
+        if s >= SLOW && self.slow.fetch_add(1, Relaxed) < 5 {
+            eprintln!("index: {} took {s} s; add it to FB_EXCLUDE if it does not need to be searchable", display(path));
+        }
+        result
+    }
+
+    /// Brings the directories in `todo` up to date. A full walk also checks everything below them;
+    /// otherwise only directories that are new to the index are followed.
+    fn walk(&self, fs: &Fs, exclude: &HashSet<String>, mut todo: Vec<u32>, full: bool) -> (usize, usize) {
+        let (mut read, mut errors) = (0, 0);
+        self.slow.store(0, Relaxed);
+        while !todo.is_empty() {
+            let mut stale = Vec::new();
+            while let Some(id) = todo.pop() {
                 let t = self.tree.read().unwrap();
-                let (Some(p), Some(n)) = (t.path(id), t.get(id)) else { continue };
-                (p, n.mtime)
-            };
-            self.at.lock().unwrap().clone_from(&path);
-            let begun = Instant::now();
-            let listed = (|| {
-                let dir = fs.dir(&path)?;
-                let st = rustix::fs::fstat(&dir)?;
-                let mtime = st.st_mtime as i64 * 1_000_000_000 + st.st_mtime_nsec as i64;
-                if full && mtime == known {
-                    return Ok(None);
+                let (Some(node), Some(path)) = (t.get(id), t.path(id)) else { continue };
+                let known = node.mtime;
+                drop(t);
+                // One system call tells that nothing changed. This is not worth other threads.
+                if full && known != UNREAD && self.watch(&path, || fs.mtime(&path)).is_ok_and(|m| m == known) {
+                    todo.extend(self.tree.read().unwrap().get(id).into_iter().flat_map(|n| n.dirs.iter()));
+                    continue;
                 }
-                // A change in the same clock tick as this read would not move mtime again.
-                let mut settled = now_ns() - mtime > 2_000_000_000;
-                let list = read_names(&dir, &path, exclude)?;
-                for p in &list.parts {
-                    // Look again next time in case this process dies before finishing it.
-                    settled &= remove_orphan(&dir, p.as_ref(), self.started);
+                stale.push((id, path));
+                if stale.len() == ROUND {
+                    break;
                 }
-                Ok::<_, io::Error>(Some((if settled { mtime } else { UNREAD }, list)))
-            })();
-            if begun.elapsed() > SLOW && slow < 5 {
-                slow += 1;
-                let s = begun.elapsed().as_secs();
-                eprintln!("index: {} took {s} s; add it to FB_EXCLUDE if it does not need to be searchable", display(&path));
             }
-            match listed {
-                Ok(None) => stack.extend(self.tree.read().unwrap().get(id).into_iter().flat_map(|n| n.dirs.iter())),
-                Ok(Some((mtime, l))) => {
-                    read += 1;
-                    let mut t = self.tree.write().unwrap();
-                    let fresh = t.apply(id, mtime, l.files, l.dirs);
-                    if full {
-                        stack.extend(t.get(id).into_iter().flat_map(|n| n.dirs.iter()));
-                    } else {
-                        stack.extend(fresh);
-                    }
+            let results = par(READERS, &stale, |(_, path)| self.watch(path, || self.look(fs, exclude, path)));
+            let mut t = self.tree.write().unwrap();
+            for ((id, path), result) in stale.into_iter().zip(results) {
+                // Applying an earlier result of this round may have removed the directory and given its
+                // number to another one.
+                if t.path(id).as_ref() != Some(&path) {
+                    continue;
                 }
-                Err(e) => {
+                match result {
+                    Ok((mtime, list)) => {
+                        read += 1;
+                        let fresh = t.apply(id, mtime, list.files, list.dirs);
+                        todo.extend(if full { t.get(id).map_or(vec![], |n| n.dirs.to_vec()) } else { fresh });
+                    }
                     // A directory that disappeared goes away with its parent's listing.
-                    if e.kind() != io::ErrorKind::NotFound {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        todo.extend(t.get(id).filter(|_| !full && id != ROOT).map(|n| n.parent));
+                    }
+                    Err(e) => {
                         errors += 1;
                         if errors <= 5 {
                             eprintln!("index: cannot read {}: {e}", display(&path));
                         }
-                    } else if !full && id != ROOT {
-                        let parent = self.tree.read().unwrap().get(id).map(|n| n.parent);
-                        stack.extend(parent);
                     }
                 }
             }
         }
         (read, errors)
+    }
+
+    /// Reads a directory. Returns the mtime to remember with the names.
+    fn look(&self, fs: &Fs, exclude: &HashSet<String>, path: &Path) -> io::Result<(i64, Listing)> {
+        let dir = fs.dir(path)?;
+        let mtime = mtime(&rustix::fs::fstat(&dir)?);
+        // A change in the same clock tick as this read would not move mtime again.
+        let mut settled = now_ns() - mtime > 2_000_000_000;
+        let list = read_names(&dir, path, exclude)?;
+        for p in &list.parts {
+            // Look again next time in case this process dies before finishing it.
+            settled &= remove_orphan(&dir, p.as_ref(), self.started);
+        }
+        Ok((if settled { mtime } else { UNREAD }, list))
     }
 
     fn save(&self, file: &Path, key: &str) {
@@ -412,58 +452,67 @@ impl Index {
     /// Every word must appear in the item's name or in a parent directory's name, and at least one
     /// in the item's own name. Returns the hits and whether there were more than `limit`.
     pub fn search(&self, query: &str, limit: usize) -> (Vec<Hit>, bool) {
-        let mut terms: Vec<String> = Vec::new();
-        for w in query.split_whitespace().take(16) {
-            let mut t = String::new();
-            fold(w, &mut t);
-            terms.push(t);
-        }
-        if terms.is_empty() {
+        // A regex compares without regard to case, in place and many bytes at a time. Folding each
+        // name first would take most of the time.
+        let word = |w: &str| RegexBuilder::new(&regex::escape(w)).case_insensitive(true).build().ok();
+        let words: Vec<Regex> = query.split_whitespace().take(16).filter_map(word).collect();
+        if words.is_empty() {
             return (vec![], false);
         }
-        let all = (1u32 << terms.len()) - 1;
-        let mut buf = String::new();
-        let mut mask = |name: &str| {
-            fold(name, &mut buf);
-            terms.iter().enumerate().fold(0, |m, (i, t)| m | (u32::from(buf.contains(t.as_str())) << i))
-        };
+        let all = (1u32 << words.len()) - 1;
+        let mask =
+            |words: &[Regex], name: &str| words.iter().enumerate().fold(0, |m, (i, w)| m | u32::from(w.is_match(name.as_bytes())) << i);
         let tree = self.tree.read().unwrap();
-        let mut hits = Vec::new();
-        // Items: node and the words already matched by the directories above and including it.
-        let mut stack = vec![(ROOT, 0u32)];
-        while let Some((id, above)) = stack.pop() {
-            let Some(n) = tree.get(id) else { continue };
-            let mut dir: Option<String> = None;
-            let mut hit = |name: &str, is_dir: bool| {
-                let dir = dir.get_or_insert_with(|| display(&tree.path(id).unwrap_or_default()));
-                hits.push(Hit { dir: dir.clone(), name: name.into(), is_dir });
-                hits.len() > limit
-            };
-            let mut full = false;
-            for d in &n.dirs {
-                let Some(c) = tree.get(*d) else { continue };
-                let own = mask(&c.name);
-                if own != 0 && own | above == all && hit(&c.name, true) {
-                    full = true;
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        let chunk = (tree.nodes.len() / threads / 2).max(1024);
+        let parts: Vec<(usize, &[Option<Node>])> = tree.nodes.chunks(chunk).enumerate().map(|(i, c)| (i * chunk, c)).collect();
+        // Each thread works on its own copy; sharing one would make them wait for each other.
+        let own = par(threads, &parts, |(_, part)| {
+            let words = words.clone();
+            part.iter().map(|n| n.as_ref().map_or(0, |n| mask(&words, &n.name))).collect::<Vec<u32>>()
+        })
+        .concat();
+        // The words found in a directory's own name and in those above it.
+        let through = |mut id: u32| {
+            let mut m = own[id as usize];
+            while id != ROOT {
+                id = tree.nodes[id as usize].as_ref().map_or(ROOT, |n| n.parent);
+                m |= own[id as usize];
+            }
+            m
+        };
+        let mut hits = par(threads, &parts, |(base, part)| {
+            let words = words.clone();
+            let mut hits = Vec::new();
+            for (i, n) in part.iter().enumerate() {
+                let Some(n) = n else { continue };
+                let id = (base + i) as u32;
+                let above = through(id);
+                if own[id as usize] != 0 && above == all {
+                    hits.push((n.parent, &*n.name, true));
+                }
+                // Rules out most directories without looking at single names: words that no directory
+                // name contains must all be in here somewhere.
+                let here = |(_, w): (usize, &Regex)| w.is_match(n.files.as_bytes());
+                let mut every = words.iter().enumerate();
+                let possible = if above == all { every.any(here) } else { every.filter(|(i, _)| above >> i & 1 == 0).all(here) };
+                if possible {
+                    let wanted = |f: &&str| Some(mask(&words, f)).is_some_and(|m| m != 0 && m | above == all);
+                    let matches = n.files.split('/').filter(wanted);
+                    hits.extend(matches.take(limit + 1).map(|f| (id, f, false)));
+                }
+                if hits.len() > limit {
                     break;
                 }
-                stack.push((*d, above | own));
             }
-            if !full && !n.files.is_empty() {
-                for f in n.files.split('/') {
-                    let own = mask(f);
-                    if own != 0 && own | above == all && hit(f, false) {
-                        full = true;
-                        break;
-                    }
-                }
-            }
-            if full {
-                hits.truncate(limit);
-                return (hits, true);
-            }
-        }
-        (hits, false)
+            hits
+        })
+        .concat();
+        let more = hits.len() > limit;
+        hits.truncate(limit);
+        let hit =
+            |(dir, name, is_dir): (u32, &str, bool)| Hit { dir: display(&tree.path(dir).unwrap_or_default()), name: name.into(), is_dir };
+        (hits.into_iter().map(hit).collect(), more)
     }
 }
 
@@ -472,7 +521,8 @@ fn load(file: &Path, key: &str) -> Option<Tree> {
     if let Ok(f) = std::fs::File::open(file) {
         cache::drop_range(&f, 0, 0);
     }
-    let (k, tree): (&str, Tree) = postcard::from_bytes(&bytes).ok()?;
+    let (k, mut tree): (&str, Tree) = postcard::from_bytes(&bytes).ok()?;
+    tree.files = tree.nodes.iter().flatten().map(|n| count(&n.files)).sum();
     (k == key && tree.valid()).then_some(tree)
 }
 
@@ -500,7 +550,7 @@ mod tests {
     }
     fn idle(ix: &Index) -> bool {
         let s = ix.status();
-        !s.scanning && s.last_scan.is_some() && !ix.queued.load(Ordering::SeqCst)
+        !s.scanning && s.last_scan.is_some()
     }
     fn names(ix: &Index, q: &str) -> Vec<String> {
         let mut v: Vec<_> = ix.search(q, 100).0.into_iter().map(|h| format!("{}|{}", h.dir, h.name)).collect();
@@ -577,6 +627,18 @@ mod tests {
     }
 
     #[test]
+    fn damaged_trees_are_refused() {
+        let mut t = Tree::new();
+        t.apply(ROOT, 0, "".into(), vec!["a".into(), "b".into(), "c".into()]);
+        t.apply(ROOT, 0, "".into(), vec!["a".into()]);
+        assert!(t.valid() && t.free.len() == 2);
+        t.free[0] = t.free[1];
+        assert!(!t.valid(), "a free id listed twice");
+        t.free = vec![1];
+        assert!(!t.valid(), "a free id in use");
+    }
+
+    #[test]
     fn limit_reports_truncation() {
         let t = tempfile::tempdir().unwrap();
         let r = t.path().join("r");
@@ -588,5 +650,7 @@ mod tests {
         assert!(h.len() == 3 && more);
         let (h, more) = ix.search("f", 5);
         assert!(h.len() == 5 && !more);
+        assert!(ix.search("f0/f1", 5).0.is_empty(), "names are matched one by one");
+        assert!(ix.search(".", 5).0.is_empty(), "words are not patterns");
     }
 }

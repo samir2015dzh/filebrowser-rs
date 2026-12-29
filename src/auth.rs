@@ -1,4 +1,4 @@
-use crate::error::{Error, Result, err};
+use crate::error::{Result, bad, err};
 use argon2::password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash};
 use argon2::{Algorithm, Argon2, Params, Version};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -40,32 +40,24 @@ fn argon() -> Argon2<'static> {
     Argon2::new(Algorithm::Argon2id, Version::V0x13, Params::new(19 * 1024, 2, 1, None).expect("valid parameters"))
 }
 
-/// One hash at a time, so parallel logins cannot multiply the 19 MiB.
-static ONE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+/// One hash at a time, so parallel requests cannot multiply the 19 MiB.
+static ONE: Mutex<()> = Mutex::new(());
 
-pub fn hash_blocking(password: &str) -> String {
-    argon().hash_password(password.as_bytes()).expect("hash password").to_string()
-}
-
-pub async fn hash(password: String) -> Result<String> {
+pub fn hash(password: &str) -> Result<String> {
     if password.chars().count() < MIN_PASSWORD {
-        return err(StatusCode::BAD_REQUEST, format!("密码至少 {MIN_PASSWORD} 位"));
+        return bad(format!("密码至少 {MIN_PASSWORD} 位"));
     }
-    let _permit = ONE.acquire().await;
-    Ok(tokio::task::spawn_blocking(move || hash_blocking(&password)).await?)
+    let _one = ONE.lock();
+    Ok(argon().hash_password(password.as_bytes()).expect("hash password").to_string())
 }
 
 /// `None` still does the work, so timing does not reveal whether an account exists.
-pub async fn verify(password: String, hash: Option<String>) -> Result<bool> {
-    static DUMMY: LazyLock<String> = LazyLock::new(|| hash_blocking("dummy"));
-    let _permit = ONE.acquire().await;
-    Ok(tokio::task::spawn_blocking(move || {
-        let known = hash.is_some();
-        let hash = hash.unwrap_or_else(|| DUMMY.clone());
-        let ok = PasswordHash::new(&hash).is_ok_and(|h| argon().verify_password(password.as_bytes(), &h).is_ok());
-        ok && known
-    })
-    .await?)
+pub fn verify(password: &str, hash: Option<&str>) -> bool {
+    static DUMMY: LazyLock<String> = LazyLock::new(|| self::hash("no such user").expect("long enough"));
+    let known = hash.is_some();
+    let hash = hash.unwrap_or_else(|| &DUMMY);
+    let _one = ONE.lock();
+    PasswordHash::new(hash).is_ok_and(|h| argon().verify_password(password.as_bytes(), &h).is_ok()) && known
 }
 
 /// Cookie value proving that a share's password was entered. Changing the password voids it.
@@ -113,7 +105,7 @@ impl Throttle {
             *e = (0, Instant::now());
         }
         if e.0 >= TRIES {
-            return Err(Error(StatusCode::TOO_MANY_REQUESTS, format!("尝试次数过多，请 {} 分钟后再试", lock.as_secs() / 60)));
+            return err(StatusCode::TOO_MANY_REQUESTS, format!("尝试次数过多，请 {} 分钟后再试", lock.as_secs() / 60));
         }
         *e = (e.0 + 1, Instant::now());
         Ok(())
@@ -128,13 +120,13 @@ impl Throttle {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn passwords() {
-        let h = hash("correct horse".into()).await.unwrap();
-        assert!(verify("correct horse".into(), Some(h.clone())).await.unwrap());
-        assert!(!verify("wrong".into(), Some(h)).await.unwrap());
-        assert!(!verify("dummy".into(), None).await.unwrap());
-        assert!(hash("short".into()).await.is_err());
+    #[test]
+    fn passwords() {
+        let h = hash("correct horse").unwrap();
+        assert!(verify("correct horse", Some(&h)));
+        assert!(!verify("wrong", Some(&h)));
+        assert!(!verify("no such user", None));
+        assert!(hash("short").is_err());
     }
 
     #[test]

@@ -19,27 +19,27 @@ function h(tag, props = {}, ...kids) {
 const ICONS = {
   dir: ['#f0b63a', 'M2 6a2 2 0 0 1 2-2h5l2 2.5h9a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z'],
   video: ['#b2476b', 'M4 4h16a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zm6 4.5v7l6-3.5z'],
-  audio: ['#7a5bb0', 'M9 4l11-2v13.5a3 3 0 1 1-2-2.8V7L11 8.300v9.200a3 3 0 1 1-2-2.800z'],
-  image: ['#3d8b5f', 'M4 4h16a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zm1 13h14l-5-7-3.500 4.500L8.500 12z'],
-  file: ['#8a9497', 'M6 2h8l5 5v14a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1zm7 1.500V8h4.500z'],
+  audio: ['#7a5bb0', 'M9 4l11-2v13.5a3 3 0 1 1-2-2.8V7L11 8.3v9.2a3 3 0 1 1-2-2.8z'],
+  image: ['#3d8b5f', 'M4 4h16a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zm1 13h14l-5-7-3.5 4.5L8.5 12z'],
+  file: ['#8a9497', 'M6 2h8l5 5v14a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1zm7 1.5V8h4.5z'],
 };
 const KINDS = {
   video: /\.(mkv|mp4|avi|mov|ts|m2ts|wmv|flv|webm|rmvb|iso|mpg|m4v)$/i,
   audio: /\.(mp3|flac|m4a|aac|ogg|opus|wav|ape|wma|dsf|dff)$/i,
   image: /\.(jpe?g|png|gif|webp|heic|avif|bmp|svg|tiff?)$/i,
 };
+function svg(viewBox, d, attrs) {
+  const [el, path] = ['svg', 'path'].map((t) => document.createElementNS('http://www.w3.org/2000/svg', t));
+  Object.entries({ viewBox, ...attrs }).forEach(([k, v]) => el.setAttribute(k, v));
+  path.setAttribute('d', d);
+  el.append(path);
+  return el;
+}
+const icons = {};
 function icon(name, dir) {
   const kind = dir ? 'dir' : Object.keys(KINDS).find((k) => KINDS[k].test(name)) ?? 'file';
-  const ns = 'http://www.w3.org/2000/svg';
-  const svg = document.createElementNS(ns, 'svg');
-  svg.setAttribute('viewBox', '0 0 24 24');
-  svg.setAttribute('aria-hidden', 'true');
-  const p = document.createElementNS(ns, 'path');
-  p.setAttribute('fill', ICONS[kind][0]);
-  p.setAttribute('fill-rule', 'evenodd');
-  p.setAttribute('d', ICONS[kind][1]);
-  svg.append(p);
-  return svg;
+  icons[kind] ??= svg('0 0 24 24', ICONS[kind][1], { fill: ICONS[kind][0], 'fill-rule': 'evenodd', 'aria-hidden': true });
+  return icons[kind].cloneNode(true);
 }
 
 const size = (n) => {
@@ -128,8 +128,14 @@ let user = null;
 let view = { path: '/', items: [] };
 let picked = new Set();
 let clip = null; // { paths, move }
-const prefs = { sort: 'name', hidden: false, ...JSON.parse(localStorage.getItem('prefs') || '{}') };
-const savePrefs = () => localStorage.setItem('prefs', JSON.stringify(prefs));
+const prefs = { sort: 'name', hidden: false };
+// 浏览器可能禁用了存储，里面的内容也可能是坏的。
+try { Object.assign(prefs, JSON.parse(localStorage.prefs)); } catch { /* 用默认值 */ }
+function setPref(key, value) {
+  prefs[key] = value;
+  try { localStorage.prefs = JSON.stringify(prefs); } catch { /* 只在这次打开时有效 */ }
+  draw();
+}
 
 function here() {
   let p = '/';
@@ -139,6 +145,7 @@ function here() {
 
 // ---- 登录 ----
 function login(message = '') {
+  visit++;
   user = null;
   const error = h('p', { className: 'error', role: 'alert' }, message);
   const submit = async (e) => {
@@ -156,7 +163,7 @@ function login(message = '') {
         user = r;
         resume();
       }
-      route();
+      go();
     } catch (x) {
       error.textContent = x.message;
       f.code?.select();
@@ -189,25 +196,25 @@ function frame(...content) {
 }
 
 // ---- 文件列表 ----
+const byName = new Intl.Collator('zh-CN', { numeric: true }).compare;
 const ORDER = {
-  name: (a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true }),
+  name: (a, b) => byName(a.name, b.name),
   size: (a, b) => b.size - a.size || ORDER.name(a, b),
   mtime: (a, b) => b.mtime - a.mtime,
 };
-const canEdit = () => !share;
 const visible = () => view.items
   .filter((i) => prefs.hidden || !i.name.startsWith('.'))
-  .sort((a, b) => b.dir - a.dir || ORDER[prefs.sort](a, b));
+  .sort((a, b) => b.dir - a.dir || (ORDER[prefs.sort] ?? ORDER.name)(a, b));
 
-async function files(path) {
-  const data = await api('GET', (share ? base : '/api/list') + query({ path }));
-  if (here() !== path && !(path === '/' && here() === '')) return;
-  if (view.path !== path) picked.clear();
-  view = { ...data, path };
-  if (data.file) return single(data);
-  const names = new Set(data.items.map((i) => i.name));
-  picked = new Set([...picked].filter((n) => names.has(n)));
-  draw();
+async function files() {
+  const path = here();
+  const data = await api('GET', base + '/list' + query({ path }));
+  return () => {
+    const names = new Set(data.items.map((i) => i.name));
+    picked = new Set(view.path === path ? [...picked].filter((n) => names.has(n)) : []);
+    view = { ...data, path };
+    data.file ? single(data) : draw();
+  };
 }
 
 function single(d) {
@@ -224,31 +231,44 @@ function draw() {
   document.title = parts.at(-1) ?? root;
   const crumbs = h('nav', { className: 'crumbs', ariaLabel: '路径' }, h('a', { href: '#/' }, root),
     parts.flatMap((p, i) => [h('i', {}, '/'), h('a', { href: link('/' + parts.slice(0, i + 1).join('/')) }, p)]));
-  const sort = h('select', { ariaLabel: '排序', onchange: (e) => { prefs.sort = e.target.value; savePrefs(); draw(); } },
+  const sort = h('select', { ariaLabel: '排序', onchange: (e) => setPref('sort', e.target.value) },
     [['name', '按名称'], ['mtime', '按时间'], ['size', '按大小']].map(([v, t]) => h('option', { value: v, selected: prefs.sort === v }, t)));
   const shown = visible();
   const hiddenCount = items.filter((i) => i.name.startsWith('.')).length;
   const tools = h('div', { className: 'tools' },
-    (canEdit() || view.upload) && h('button', { className: 'main', onclick: () => pick(false) }, '上传'),
-    canEdit() && h('button', { onclick: () => pick(true) }, '上传文件夹'),
-    canEdit() && h('button', { onclick: mkdir }, '新建文件夹'),
-    shown.length > 0 && h('button', { onclick: () => {
-      picked = picked.size === shown.length ? new Set() : new Set(shown.filter((i) => !i.bad).map((i) => i.name));
-      draw();
-    } }, picked.size && picked.size === shown.length ? '取消全选' : '全选'),
+    (!share || view.upload) && h('button', { className: 'main', onclick: () => pick(false) }, '上传'),
+    !share && h('button', { onclick: () => pick(true) }, '上传文件夹'),
+    !share && h('button', { onclick: mkdir }, '新建文件夹'),
+    shown.length > 0 && h('button', { id: 'all', onclick: () => pickOnly(allPicked() ? [] : usable()) }),
     sort,
-    hiddenCount > 0 && h('button', { className: 'flat', onclick: () => { prefs.hidden = !prefs.hidden; savePrefs(); draw(); } },
+    hiddenCount > 0 && h('button', { className: 'flat', onclick: () => setPref('hidden', !prefs.hidden) },
       prefs.hidden ? '不显示隐藏文件' : `显示 ${hiddenCount} 个隐藏文件`),
-    h('span', { className: 'soft' }, `${shown.length} 项` + (view.total ? `，剩余 ${size(view.free)} / ${size(view.total)}` : '')));
-  frame(crumbs, tools, shown.length ? h('ul', { className: 'list' }, shown.map(row)) : h('p', { className: 'empty' }, '这个文件夹是空的'));
+    h('span', { className: 'soft' }, `${shown.length} 项` + (view.disk?.[1] ? `，剩余 ${view.disk.map(size).join(' / ')}` : '')));
+  const list = h('ul', { className: 'list' });
+  // 先画到用户正在看的位置，其余的分批补上：两万项一次画完，页面要卡两秒。
+  const fill = (from, to) => {
+    list.append(...shown.slice(from, to).map(row));
+    if (to < shown.length) setTimeout(() => list.isConnected && fill(to, to + 200));
+  };
+  fill(0, 100 + Math.ceil(scrollY / 52));
+  frame(crumbs, tools, shown.length ? list : h('p', { className: 'empty' }, '这个文件夹是空的'));
+  bar();
+}
+
+const usable = () => visible().filter((i) => !i.bad).map((i) => i.name);
+const allPicked = () => picked.size > 0 && picked.size === usable().length;
+/** 改变选择，不重画列表。 */
+function pickOnly(names) {
+  picked = new Set(names);
+  for (const li of $('.list')?.children ?? []) li.mark();
   bar();
 }
 
 function row(i) {
   const path = join(view.path, i.name);
-  const box = h('input', { type: 'checkbox', checked: picked.has(i.name), disabled: i.bad, ariaLabel: `选择 ${i.name}`, onchange: () => {
+  const box = h('input', { type: 'checkbox', disabled: i.bad, ariaLabel: `选择 ${i.name}`, onchange: () => {
     box.checked ? picked.add(i.name) : picked.delete(i.name);
-    li.classList.toggle('on', box.checked);
+    li.mark();
     bar();
   } });
   const text = h('span', {}, i.name,
@@ -257,11 +277,13 @@ function row(i) {
   const open = i.bad ? h('div', { className: 'open' }, icon(i.name, i.dir), text)
     : i.dir ? h('a', { className: 'open', href: link(path) }, icon('', true), text)
       : h('a', { className: 'open', href: base + '/file' + query({ path }), download: i.name }, icon(i.name), text);
-  const li = h('li', { className: picked.has(i.name) ? 'on' : '' },
+  const li = h('li', {},
     h('label', { className: 'tick' }, box), open,
     h('span', { className: 'num' }, i.dir || i.bad ? '' : size(i.size)),
     h('span', { className: 'num' }, date(i.mtime)),
     i.bad ? h('span') : h('button', { className: 'flat', ariaLabel: `${i.name} 的操作`, onclick: () => menu(i) }, '⋯'));
+  li.mark = () => li.classList.toggle('on', (box.checked = picked.has(i.name)));
+  li.mark();
   return li;
 }
 
@@ -270,12 +292,17 @@ function actions(names) {
   const one = names.length === 1 ? view.items.find((i) => i.name === names[0]) : null;
   return [
     ['下载', () => fetchItems(names)],
-    canEdit() && one && ['分享', () => newShare(one)],
-    canEdit() && one && ['重命名', () => rename(one)],
-    canEdit() && ['复制', () => { clip = { paths, move: false }; picked.clear(); draw(); }],
-    canEdit() && ['移动', () => { clip = { paths, move: true }; picked.clear(); draw(); }],
-    canEdit() && ['删除', () => remove(names), 'bad'],
+    !share && one && ['分享', () => newShare(one)],
+    !share && one && ['重命名', () => rename(one)],
+    !share && ['复制', () => hold(paths, false)],
+    !share && ['移动', () => hold(paths, true)],
+    !share && ['删除', () => remove(names), 'bad'],
   ].filter(Boolean);
+}
+
+function hold(paths, move) {
+  clip = { paths, move };
+  pickOnly([]);
 }
 
 function menu(i) {
@@ -289,6 +316,7 @@ function menu(i) {
 
 function bar() {
   $('.bar')?.remove();
+  if ($('#all')) $('#all').textContent = allPicked() ? '取消全选' : '全选';
   if (clip) {
     const n = clip.paths.length;
     app.append(h('div', { className: 'bar' }, h('b', {}, `${clip.move ? '移动' : '复制'} ${n} 项`),
@@ -297,7 +325,7 @@ function bar() {
   } else if (picked.size) {
     app.append(h('div', { className: 'bar' }, h('b', {}, `已选 ${picked.size} 项`),
       actions([...picked]).map(([t, fn]) => h('button', { onclick: fn }, t)),
-      h('button', { onclick: () => { picked.clear(); draw(); } }, '取消')));
+      h('button', { onclick: () => pickOnly([]) }, '取消')));
   }
 }
 
@@ -317,12 +345,13 @@ function fetchItems(names) {
   download(url);
 }
 
-const reload = () => files(view.path);
+/** 重新读取当前目录；用户已经去了别的页面就算了。 */
+const reload = () => location.hash.startsWith('#!') || attempt(show);
 
 async function mkdir() {
   const done = await dialog('新建文件夹', field('名称', { name: 'title', required: true, autocomplete: 'off' }), [['创建', 'ok']],
     (_, f) => api('POST', '/api/mkdir', { path: join(view.path, f.title.value) }));
-  if (done) attempt(reload);
+  if (done) reload();
 }
 
 async function rename(i) {
@@ -330,7 +359,7 @@ async function rename(i) {
   if (!i.dir) props['data-stem'] = '';
   const done = await dialog('重命名', field('新名称', props), [['保存', 'ok']],
     (_, f) => f.title.value === i.name || api('POST', '/api/rename', { path: join(view.path, i.name), name: f.title.value }));
-  if (done) { picked.clear(); attempt(reload); }
+  if (done) { picked.clear(); reload(); }
 }
 
 async function remove(names) {
@@ -371,7 +400,7 @@ let polling;
 function track(job) {
   if (job.finished) {
     if (job.error) toast(`${job.label}：${job.error}`);
-    return attempt(reload);
+    return reload();
   }
   watching.set(job.id, job);
   tasks();
@@ -380,47 +409,79 @@ function track(job) {
 async function poll() {
   const all = await api('GET', '/api/jobs').catch(() => null);
   if (!all) return;
-  for (const id of [...watching.keys()]) {
+  for (const [id, { label }] of [...watching]) {
     const j = all.find((x) => x.id === id);
     if (j && !j.finished) { watching.set(id, j); continue; }
     watching.delete(id);
-    toast(j?.error ? `${j.label}：${j.error}` : `${j?.label ?? '任务'}：完成`);
-    if (!location.hash.startsWith('#!')) attempt(reload);
+    // 任务记录只在内存里，找不到就说明服务器重启过。
+    toast(`${label}：${j ? j.error ?? '完成' : '服务器重启过，任务可能没有做完，请检查结果'}`);
+    reload();
   }
   if (!watching.size) polling = clearInterval(polling);
   tasks();
 }
 
 // ---- 上传 ----
+const PART = 8 << 20;
+const RETRIES = 30;
 const queue = [];
-let current = null;
-const uploads = { done: 0, failed: 0 };
+const active = new Set();
+const tally = { done: 0, skipped: 0, failed: 0, reason: '' };
 
 function pick(folder) {
-  const input = h('input', { type: 'file', multiple: true, onchange: () => enqueue([...input.files].map((f) => [f, f.webkitRelativePath || f.name])) });
+  const input = h('input', { type: 'file', multiple: true, onchange: () => input.files.length && enqueue([...input.files].map((f) => [f, f.webkitRelativePath || f.name])) });
   if (folder) input.webkitdirectory = true;
   input.click();
 }
 
 async function enqueue(list) {
-  if (!list.length) return;
   const dir = view.path;
+  const top = (name) => name.split('/')[0];
   const have = new Set(view.items.map((i) => i.name));
-  const clash = list.filter(([, name]) => have.has(name));
+  const clash = [...new Set(list.map(([, name]) => top(name)))].filter((n) => have.has(n));
   let conflict = 'fail';
   if (clash.length && !share) {
-    conflict = await dialog(`已有 ${clash.length} 个同名文件`, h('p', {}, clash.slice(0, 5).map((c) => c[1]).join('、') + (clash.length > 5 ? ' 等' : '')), CLASH);
+    conflict = await dialog(`已有 ${clash.length} 个同名项目`, [
+      h('p', {}, clash.slice(0, 5).join('、') + (clash.length > 5 ? ' 等' : '')),
+      list.some(([, name]) => name.includes('/')) && h('p', { className: 'soft' }, '同名文件夹会合并，下面的选择只影响里面的同名文件。')], CLASH);
     if (!conflict) return;
-    if (conflict === 'skip') list = list.filter(([, name]) => !have.has(name));
   }
-  if (conflict === 'skip') conflict = 'fail';
-  queue.push(...list.map(([file, name]) => ({ file, path: join(dir, name), conflict, dir })));
-  if (!current) next();
+  const skip = conflict === 'skip';
+  queue.push(...list.map(([file, name]) => ({ file, path: join(dir, name), conflict: skip ? 'fail' : conflict, skip, dir })));
+  pump();
+}
+
+/** 小文件同时传 4 个，省下来回等待的时间；大文件一次只传一个。 */
+function pump() {
+  const big = (u) => u.file.size > PART;
+  while (queue.length && active.size < 4 && !(active.size && (big(queue[0]) || [...active].some(big)))) run(queue.shift());
+  if (!active.size && Object.values(tally).some(Boolean)) {
+    toast(`上传完成 ${tally.done} 个` + (tally.skipped ? `，跳过 ${tally.skipped} 个` : '') + (tally.failed ? `，失败 ${tally.failed} 个。${tally.reason}` : ''));
+    Object.assign(tally, { done: 0, skipped: 0, failed: 0, reason: '' });
+  }
   tasks();
 }
 
-const PART = 8 << 20;
-const RETRIES = 30;
+async function run(u) {
+  active.add(u);
+  try {
+    await send(u);
+    tally.done++;
+  } catch (e) {
+    if (u.cancelled) {
+      if (u.parts) request(u, 'DELETE').catch(() => {});
+    } else if (u.skip && e.status === 409) {
+      tally.skipped++;
+    } else {
+      tally.failed++;
+      toast(tally.reason = `${u.file.name}：${e.message}`);
+    }
+  }
+  active.delete(u);
+  if (u.dir === view.path && (!queue.length && !active.size || tally.done % 50 === 49)) reload();
+  pump();
+}
+
 const wait = (ms) => new Promise((ok) => setTimeout(ok, ms));
 const random = () => Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => b.toString(16).padStart(2, '0')).join('');
 // 分享页的访客没有账号，用这个标记认出是不是同一个人在续传。
@@ -433,30 +494,6 @@ const visitor = () => {
   }
 };
 
-async function next() {
-  const u = queue.shift();
-  current = u ?? null;
-  if (!u) {
-    if (uploads.done || uploads.failed) toast(`上传完成 ${uploads.done} 个` + (uploads.failed ? `，失败 ${uploads.failed} 个` : ''));
-    uploads.done = uploads.failed = 0;
-    return tasks();
-  }
-  tasks();
-  try {
-    await send(u);
-    uploads.done++;
-  } catch (e) {
-    if (u.cancelled) {
-      if (u.parts) request(u, 'DELETE', '/upload/part').catch(() => {});
-    } else {
-      uploads.failed++;
-      toast(`${u.file.name}：${e.message}`);
-    }
-  }
-  if (u.dir === view.path && !location.hash.startsWith('#!') && (!queue.length || uploads.done % 20 === 0)) attempt(reload);
-  next();
-}
-
 // 大文件分块发送，每块都从服务器已收到的位置接着传；小文件一次发完。连接断了就等一会儿再试。
 async function send(u) {
   let failures = 0;
@@ -466,23 +503,17 @@ async function send(u) {
     if (u.cancelled) throw new Error('已取消');
     try {
       u.parts = u.file.size > PART && !u.whole;
-      if (u.parts) {
-        let r = await request(u, 'POST', '/upload/part');
-        if (r.whole) { u.whole = true; continue; }
-        if (r.offset && u.from == null) u.from = r.offset;
-        u.from ??= 0;
-        while (!r.path) {
-          const at = r.offset;
-          if (at > best) { best = at; failures = 0; }
-          u.sent = at;
-          u.waiting = false;
-          tasks();
-          r = await request(u, 'PUT', '/upload/part', u.file.slice(at, at + PART), at);
-        }
-      } else {
+      // 要跳过同名文件时也先问一声，免得白传一遍。
+      let r = u.parts || u.skip ? await request(u, 'POST') : {};
+      if (r.whole && u.parts) { u.whole = true; continue; }
+      if (u.parts) u.from ??= r.offset;
+      while (!r.path) {
+        const at = (u.parts && r.offset) || 0;
+        if (at > best) { best = at; failures = 0; }
+        u.sent = at;
         u.waiting = false;
-        u.sent = 0;
-        await request(u, 'PUT', '/upload', u.file, 0);
+        tasks();
+        r = await request(u, 'PUT', at, u.parts ? u.file.slice(at, at + PART) : u.file);
       }
       return;
     } catch (e) {
@@ -497,10 +528,10 @@ async function send(u) {
   }
 }
 
-function request(u, method, path, body, offset) {
+function request(u, method, offset, body) {
   return new Promise((ok, no) => {
     const x = (u.xhr = new XMLHttpRequest());
-    x.open(method, base + path + query({
+    x.open(method, base + '/upload' + query({
       path: u.path, conflict: u.conflict, mtime: u.file.lastModified, size: u.file.size, offset, key: visitor(), attempt: (u.attempt ??= random()),
     }));
     x.setRequestHeader('X-Requested-With', 'fb');
@@ -521,6 +552,7 @@ function request(u, method, path, body, offset) {
       try { r = JSON.parse(x.responseText); } catch { /* 没有响应内容 */ }
       if (x.status === 200 && r) return ok(r);
       const e = new Error(r?.error ?? (x.status === 413 ? '反向代理限制了上传大小' : x.status ? `服务器返回 ${x.status}` : '连接中断'));
+      e.status = x.status;
       e.retry = [0, 408, 429, 502, 503, 504].includes(x.status);
       no(e);
     };
@@ -536,20 +568,23 @@ function pause(u, on) {
 }
 function cancelUploads() {
   queue.length = 0;
-  current.cancelled = true;
-  current.xhr?.abort();
-  current.wake?.();
+  for (const u of active) {
+    u.cancelled = true;
+    u.xhr?.abort();
+    u.wake?.();
+  }
 }
-addEventListener('online', () => current?.waiting && current.wake?.());
+addEventListener('online', () => active.forEach((u) => u.waiting && u.wake?.()));
 
 function tasks() {
   const bar = (v, max) => h('progress', max ? { value: v, max } : {});
   const out = [];
-  if (current) {
-    const u = current;
+  const [u] = active;
+  if (u) {
+    const left = queue.length + active.size - 1;
     const note = u.paused ? '已暂停' : u.waiting ? '连接中断，正在重试' : u.from ? `已从 ${size(u.from)} 处继续` : '';
     out.push(h('div', { className: 'task' },
-      h('div', {}, h('span', {}, `上传 ${u.file.name}`), queue.length > 0 && h('small', {}, `还有 ${queue.length} 个`),
+      h('div', {}, h('span', {}, `上传 ${u.file.name}`), left > 0 && h('small', {}, `还有 ${left} 个`),
         u.parts && h('button', { onclick: () => pause(u, !u.paused) }, u.paused ? '继续' : '暂停'),
         h('button', { onclick: cancelUploads }, '取消')),
       bar(u.sent ?? 0, u.file.size), h('small', { className: 'soft' }, `${size(u.sent ?? 0)} / ${size(u.file.size)}`, note && ` · ${note}`)));
@@ -561,9 +596,9 @@ function tasks() {
   }
   $('#tasks').replaceChildren(...out);
 }
-window.addEventListener('beforeunload', (e) => current && e.preventDefault());
+window.addEventListener('beforeunload', (e) => active.size && e.preventDefault());
 
-const droppable = () => $('.crumbs') && (canEdit() || view.upload);
+const droppable = () => $('.crumbs') && (!share || view.upload);
 addEventListener('dragover', (e) => { if (droppable()) { e.preventDefault(); document.body.classList.add('drop'); } });
 addEventListener('dragleave', (e) => !e.relatedTarget && document.body.classList.remove('drop'));
 addEventListener('drop', async (e) => {
@@ -571,24 +606,32 @@ addEventListener('drop', async (e) => {
   if (!droppable()) return;
   e.preventDefault();
   const list = [];
+  const empty = [];
   const walk = async (entry, prefix) => {
     if (entry.isFile) return list.push([await new Promise((ok, no) => entry.file(ok, no)), prefix + entry.name]);
     const reader = entry.createReader();
-    for (;;) {
+    for (let n = 0; ; n++) {
       const batch = await new Promise((ok, no) => reader.readEntries(ok, no));
-      if (!batch.length) return;
+      if (!batch.length) return n || empty.push(prefix + entry.name);
       for (const c of batch) await walk(c, `${prefix}${entry.name}/`);
     }
   };
   const entries = [...e.dataTransfer.items].map((i) => i.webkitGetAsEntry()).filter(Boolean);
   await attempt(async () => { for (const x of entries) await walk(x, ''); });
-  enqueue(list);
+  if (list.length) enqueue(list);
+  if (!empty.length || share) return;
+  // 空文件夹里没有文件可传，单独建。已经有了就不用管。
+  const dirs = new Set(empty.flatMap((e) => e.split('/').map((_, i, all) => all.slice(0, i + 1).join('/'))));
+  const root = view.path;
+  await attempt(async () => {
+    for (const d of dirs) await api('POST', '/api/mkdir', { path: join(root, d) }).catch((e) => { if (e.status !== 409) throw e; });
+  });
+  reload();
 });
 
 // ---- 搜索 ----
 async function search(q) {
   const { items, more } = await api('GET', '/api/search' + query({ q }));
-  document.title = `搜索 ${q}`;
   const rows = items.map((i) => {
     const path = join(i.dir, i.name);
     return h('li', {}, h('span'),
@@ -596,9 +639,12 @@ async function search(q) {
       h('span', { className: 'num' }), h('span', { className: 'num' }),
       i.is_dir ? h('span') : h('button', { className: 'flat', ariaLabel: `下载 ${i.name}`, title: '下载', onclick: () => download('/api/file' + query({ path })) }, '↓'));
   });
-  frame(h('h1', {}, items.length ? `“${q}”的搜索结果` : `没有找到“${q}”`),
-    h('p', { className: 'soft' }, more ? `只显示前 ${items.length} 项，可以多加几个词缩小范围。` : items.length ? `共 ${items.length} 项` : '只搜索文件名和文件夹名。多个词用空格分开，也会匹配上级文件夹的名字。'),
-    h('ul', { className: 'list' }, rows)).elements.q.value = q;
+  return () => {
+    document.title = `搜索 ${q}`;
+    frame(h('h1', {}, items.length ? `“${q}”的搜索结果` : `没有找到“${q}”`),
+      h('p', { className: 'soft' }, more ? `只显示前 ${items.length} 项，可以多加几个词缩小范围。` : items.length ? `共 ${items.length} 项` : '只搜索文件名和文件夹名。多个词用空格分开，也会匹配上级文件夹的名字。'),
+      h('ul', { className: 'list' }, rows)).elements.q.value = q;
+  };
 }
 
 // ---- 分享 ----
@@ -626,36 +672,31 @@ async function newShare(i) {
 
 async function shares() {
   const list = await api('GET', '/api/shares');
-  document.title = '分享';
   const now = Date.now() / 1000;
-  frame(h('h1', {}, '分享'), list.length ? h('ul', { className: 'cards' }, list.map((s) => h('li', {},
-    h('div', {}, s.path, h('small', {}, [
-      s.expires ? (s.expires < now ? '已过期' : `${date(s.expires)} 到期`) : '永久有效',
-      s.has_password && '有密码', s.upload && '可上传'].filter(Boolean).join(' · '))),
-    h('button', { onclick: () => copy(shareUrl(s)) }, '复制链接'),
-    h('button', { className: 'bad', onclick: () => attempt(async () => { await api('DELETE', '/api/shares' + query({ token: s.token })); shares(); }) }, '取消分享'))))
-    : h('p', { className: 'empty' }, '还没有分享。在文件旁的 ⋯ 菜单里可以创建。'));
+  return () => {
+    document.title = '分享';
+    frame(h('h1', {}, '分享'), list.length ? h('ul', { className: 'cards' }, list.map((s) => h('li', {},
+      h('div', {}, s.path, h('small', {}, [
+        s.expires ? (s.expires < now ? '已过期' : `${date(s.expires)} 到期`) : '永久有效',
+        s.has_password && '有密码', s.upload && '可上传'].filter(Boolean).join(' · '))),
+      h('button', { onclick: () => copy(shareUrl(s)) }, '复制链接'),
+      h('button', { className: 'bad', onclick: () => attempt(async () => { await api('DELETE', '/api/shares' + query({ token: s.token })); await show(); }) }, '取消分享'))))
+      : h('p', { className: 'empty' }, '还没有分享。在文件旁的 ⋯ 菜单里可以创建。'));
+  };
 }
 
 // ---- 设置 ----
 const secretField = () => field('当前密码', { name: 'old', type: 'password', required: true, autocomplete: 'current-password' });
 async function refreshUser() {
   user = await api('GET', '/api/me');
-  await settings();
+  await show();
 }
 async function enable2fa() {
   const { secret, uri, qr } = await api('POST', '/api/2fa/new');
-  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  svg.setAttribute('viewBox', `0 0 ${qr.size} ${qr.size}`);
-  svg.setAttribute('class', 'qr');
-  svg.setAttribute('role', 'img');
-  svg.setAttribute('aria-label', '两步验证二维码');
-  const path = document.createElementNS(svg.namespaceURI, 'path');
-  path.setAttribute('d', qr.path);
-  svg.append(path);
+  const code = svg(`0 0 ${qr.size} ${qr.size}`, qr.path, { class: 'qr', role: 'img', 'aria-label': '两步验证二维码' });
   const done = await dialog('开启两步验证', [
     h('p', {}, '用验证器 App 扫码，再填入它显示的 6 位数字。在手机上可以直接', h('a', { className: 'link', href: uri }, '在验证器里打开'), '。'),
-    svg,
+    code,
     h('p', { className: 'soft' }, '不能扫码时手动输入密钥：', h('code', {}, secret.match(/.{4}/g).join(' '))),
     secretField(), codeField()], [['开启', 'ok']],
   (_, f) => api('POST', '/api/2fa', { secret, password: f.old.value, code: f.code.value }));
@@ -674,7 +715,6 @@ async function changeName() {
 
 async function settings() {
   const [st, list, guard] = await Promise.all([api('GET', '/api/status'), user.admin ? api('GET', '/api/users') : [], user.admin && api('GET', '/api/bans')]);
-  document.title = '设置';
   const error = h('p', { className: 'error', role: 'alert' });
   const change = async (e) => {
     e.preventDefault();
@@ -692,15 +732,15 @@ async function settings() {
       field('密码', { name: 'password', type: 'password', required: true, minLength: 8, autocomplete: 'new-password' }),
       check('管理员（可以管理账号）', { name: 'admin' })], [['添加', 'ok']],
     (_, f) => api('POST', '/api/users', { name: f.username.value, password: f.password.value, admin: f.admin.checked }));
-    if (done) attempt(settings);
+    if (done) attempt(show);
   };
   const del = async (u) => {
     if (await dialog(`删除账号「${u.name}」？`, h('p', {}, '文件不受影响，该账号会立即退出登录。'), [['删除', 'yes', 'bad']]))
-      attempt(async () => { await api('DELETE', '/api/users' + query({ id: u.id })); settings(); });
+      attempt(async () => { await api('DELETE', '/api/users' + query({ id: u.id })); await show(); });
   };
   const edit = async (u, title, text, button, body) => {
     if (await dialog(title, h('p', {}, text), [button]))
-      attempt(async () => { await api('POST', '/api/users/edit', { id: u.id, ...body }); await settings(); });
+      attempt(async () => { await api('POST', '/api/users/edit', { id: u.id, ...body }); await show(); });
   };
   const others = (u) => [
     h('button', { onclick: () => (u.admin
@@ -719,48 +759,59 @@ async function settings() {
     if (s.scanning) setTimeout(watch, 1500);
   };
   const watch = () => info.isConnected && attempt(async () => showIndex(await api('GET', '/api/status')));
-  frame(h('h1', {}, '设置'),
-    h('h2', {}, '搜索索引'), info, again,
-    h('h2', {}, '我的账号'),
-    h('ul', { className: 'cards' },
-      h('li', {}, h('div', {}, user.name, h('small', {}, user.admin ? '管理员' : '普通账号')),
-        h('button', { onclick: () => attempt(changeName) }, '修改用户名'),
-        h('button', { onclick: () => attempt(async () => { await api('POST', '/api/logout'); login(); }) }, '退出登录')),
-      h('li', {}, h('div', {}, '两步验证', h('small', {}, user.totp ? '已开启，登录时需要验证码' : '未开启')),
-        user.totp ? h('button', { onclick: () => attempt(disable2fa) }, '关闭') : h('button', { className: 'main', onclick: () => attempt(enable2fa) }, '开启'))),
-    user.admin && [h('h2', {}, '其他账号'),
-      list.length > 1 ? h('ul', { className: 'cards' }, list.filter((u) => u.id !== user.id).map((u) => h('li', {},
-        h('div', {}, u.name, h('small', {}, [u.admin ? '管理员' : '普通账号', u.totp && '已开启两步验证'].filter(Boolean).join(' · '))), others(u))))
-        : h('p', { className: 'soft' }, '只有你一个账号。不能删除正在使用的账号；想换名字，直接修改用户名即可。'),
-      h('p', {}, h('button', { onclick: add }, '添加账号'))],
-    guard && [h('h2', {}, '登录保护'),
-      h('p', {}, guard.tries ? `同一个 IP 累计输错 ${guard.tries} 次会被封禁 ${guard.hours} 小时，一小时没有输错则重新计数。已登录的设备不受影响。` : 'IP 封禁已关闭（FB_BAN_TRIES=0）。'),
-      h('p', {}, `你当前的 IP：${guard.me}`, guard.private && '（内网地址，不会被封禁）'),
-      guard.private && h('p', { className: 'soft' }, '如果你现在是从外网访问，说明反向代理没有把真实 IP 传过来，封禁不会生效。请让它转发 X-Forwarded-For。'),
-      guard.untrusted_proxy && h('p', { className: 'error' }, `请求经过了一个不受信任的反向代理。如果 ${guard.me} 是你的反代，请把它加入 FB_TRUSTED_PROXIES，否则别人输错密码会把它封掉。`),
-      guard.bans.length ? h('ul', { className: 'cards' }, guard.bans.map((b) => h('li', {},
-        h('div', {}, b.ip, h('small', {}, `${date(b.created)} 封禁，${date(b.until)} 自动解除`)),
-        h('button', { onclick: () => attempt(async () => { await api('DELETE', '/api/bans' + query({ ip: b.ip })); toast(`已解除 ${b.ip}`); await settings(); }) }, '解除封禁'))))
-        : h('p', { className: 'soft' }, '目前没有被封禁的 IP。')],
-    h('h2', {}, '修改密码'),
-    h('form', { className: 'form narrow', onsubmit: change },
-      h('input', { hidden: true, autocomplete: 'username', value: user.name }),
-      secretField(),
-      field('新密码（至少 8 位）', { name: 'fresh', type: 'password', required: true, minLength: 8, autocomplete: 'new-password' }),
-      error, h('div', {}, h('button', {}, '修改密码'))));
-  showIndex(st);
+  return () => {
+    document.title = '设置';
+    frame(h('h1', {}, '设置'),
+      h('h2', {}, '搜索索引'), info, again,
+      h('h2', {}, '我的账号'),
+      h('ul', { className: 'cards' },
+        h('li', {}, h('div', {}, user.name, h('small', {}, user.admin ? '管理员' : '普通账号')),
+          h('button', { onclick: () => attempt(changeName) }, '修改用户名'),
+          h('button', { onclick: () => attempt(async () => { await api('POST', '/api/logout'); login(); }) }, '退出登录')),
+        h('li', {}, h('div', {}, '两步验证', h('small', {}, user.totp ? '已开启，登录时需要验证码' : '未开启')),
+          user.totp ? h('button', { onclick: () => attempt(disable2fa) }, '关闭') : h('button', { className: 'main', onclick: () => attempt(enable2fa) }, '开启'))),
+      user.admin && [h('h2', {}, '其他账号'),
+        list.length > 1 ? h('ul', { className: 'cards' }, list.filter((u) => u.id !== user.id).map((u) => h('li', {},
+          h('div', {}, u.name, h('small', {}, [u.admin ? '管理员' : '普通账号', u.totp && '已开启两步验证'].filter(Boolean).join(' · '))), others(u))))
+          : h('p', { className: 'soft' }, '只有你一个账号。不能删除正在使用的账号；想换名字，直接修改用户名即可。'),
+        h('p', {}, h('button', { onclick: add }, '添加账号'))],
+      guard && [h('h2', {}, '登录保护'),
+        h('p', {}, guard.tries ? `同一个 IP 累计输错 ${guard.tries} 次会被封禁 ${guard.hours} 小时，一小时没有输错则重新计数。已登录的设备不受影响。` : 'IP 封禁已关闭（FB_BAN_TRIES=0）。'),
+        h('p', {}, `你当前的 IP：${guard.me}`, guard.private && '（内网地址，不会被封禁）'),
+        guard.private && h('p', { className: 'soft' }, '如果你现在是从外网访问，说明反向代理没有把真实 IP 传过来，封禁不会生效。请让它转发 X-Forwarded-For。'),
+        guard.untrusted_proxy && h('p', { className: 'error' }, `请求经过了一个不受信任的反向代理。如果 ${guard.me} 是你的反代，请把它加入 FB_TRUSTED_PROXIES，否则别人输错密码会把它封掉。`),
+        guard.bans.length ? h('ul', { className: 'cards' }, guard.bans.map((b) => h('li', {},
+          h('div', {}, b.ip, h('small', {}, `${date(b.created)} 封禁，${date(b.until)} 自动解除`)),
+          h('button', { onclick: () => attempt(async () => { await api('DELETE', '/api/bans' + query({ ip: b.ip })); toast(`已解除 ${b.ip}`); await show(); }) }, '解除封禁'))))
+          : h('p', { className: 'soft' }, '目前没有被封禁的 IP。')],
+      h('h2', {}, '修改密码'),
+      h('form', { className: 'form narrow', onsubmit: change },
+        h('input', { hidden: true, autocomplete: 'username', value: user.name }),
+        secretField(),
+        field('新密码（至少 8 位）', { name: 'fresh', type: 'password', required: true, minLength: 8, autocomplete: 'new-password' }),
+        error, h('div', {}, h('button', {}, '修改密码'))));
+    showIndex(st);
+  };
 }
 
 // ---- 入口 ----
-async function route() {
-  $('.bar')?.remove();
-  const page = location.hash.slice(1);
+let visit = 0;
+/** 读取地址对应的页面并显示。等数据时用户又去了别处，就不能再画出来。 */
+async function show() {
+  const mine = ++visit;
+  const page = share ? '' : location.hash.slice(1);
+  const load = page.startsWith('!search/') ? () => search(decodeURIComponent(page.slice(8))) : { '!shares': shares, '!settings': settings }[page] ?? files;
   try {
-    if (share) await files(here());
-    else if (page.startsWith('!search/')) await search(decodeURIComponent(page.slice(8)));
-    else if (page === '!shares') await shares();
-    else if (page === '!settings') await settings();
-    else await files(here());
+    const paint = await load();
+    if (mine === visit) paint();
+  } catch (e) {
+    if (mine === visit) throw e;
+  }
+}
+async function go() {
+  $('.bar')?.remove();
+  try {
+    await show();
   } catch (e) {
     if (e.status === 401) return login();
     frame(h('div', { className: 'empty' }, h('p', {}, e.message), !(share && e.status === 404 && here() === '/') && h('a', { href: '#/' }, h('button', {}, '回到根目录'))));
@@ -772,14 +823,14 @@ async function resume() {
   all.filter((j) => !j.finished && !watching.has(j.id)).forEach(track);
 }
 async function start() {
-  if (share) return route();
+  if (share) return go();
   try {
     user = await api('GET', '/api/me');
     resume();
   } catch (e) {
     return e.status === 401 ? login() : app.replaceChildren(h('p', { className: 'empty' }, e.message));
   }
-  route();
+  go();
 }
-addEventListener('hashchange', () => { scrollTo(0, 0); route(); });
+addEventListener('hashchange', () => { scrollTo(0, 0); go(); });
 start();

@@ -49,10 +49,33 @@ def start():
     srv = subprocess.Popen([BIN], env=ENV, stderr=subprocess.DEVNULL)
     wait(up)
 
+def raw_put():
+    def put(q, head, *chunks, hang=False):
+        s = socket.create_connection(("127.0.0.1", PORT), timeout=20)
+        s.sendall(f"PUT /api/upload?{urllib.parse.urlencode(q)} HTTP/1.1\r\nHost: x\r\nX-Requested-With: t\r\nCookie: fbrs={a.cookies['fbrs']}\r\n{head}\r\n\r\n".encode())
+        for c in chunks: s.sendall(c)
+        if hang: return s.close()
+        r = s.recv(9999); s.close(); return r
+    # 不说明长度（curl -T -）也能传；传到一半断开则不留下文件
+    chunked = "Transfer-Encoding: chunked\r\nConnection: close"
+    assert b'"path":"/raw/a"' in put({"path": "/raw/a"}, chunked, b"5\r\nhello\r\n", b"0\r\n\r\n")
+    eq(open(f"{ROOT}/raw/a").read(), "hello")
+    put({"path": "/raw/b"}, chunked, b"5\r\nhello\r\n", hang=True)
+    # 发完就断开：文件要么没有，要么能搜到，并且重试会得到原来的结果
+    data = os.urandom(3 << 20)
+    for i in range(12):
+        q = dict(path=f"/raw/gone{i}", size=len(data), mtime=1, attempt=f"t{i}")
+        put(q, f"Content-Length: {len(data)}", data, hang=True)
+        time.sleep(0.002 * i)
+        eq(a("PUT", "/api/upload", data, **q), (200, {"path": f"/raw/gone{i}"}))
+    wait(lambda: len(a("GET", "/api/search", q="gone")[1]["items"]) == 12)
+    eq(sorted(os.listdir(f"{ROOT}/raw")), sorted(["a"] + [f"gone{i}" for i in range(12)]))
+    a("POST", "/api/delete", {"paths": ["/raw"]})
+
 def resumable():
     data, M = os.urandom(20 << 20), 1 << 20
     q = dict(path="/续传/大.bin", size=len(data), mtime=1500000000000)
-    url, dst = "/api/upload/part", f"{ROOT}/续传"
+    url, dst = "/api/upload", f"{ROOT}/续传"
     part = lambda at, end, **k: a("PUT", url, data[at:end], offset=at, **q | k)
     eq(a("POST", url, **q), (200, {"offset": 0}))
     eq(part(0, 8 * M), (200, {"offset": 8 * M}))
@@ -92,7 +115,7 @@ def resumable():
     eq(os.listdir(dst), ["大.bin"])
     eq(part(0, 5, path="/续传/超.bin", size=4)[0], 400)
     eq(a("POST", url, path="/续传/x", size=1 << 60)[0], 507)
-    eq(a("POST", url, path="/续传/x")[0], 400)
+    eq(a("POST", url, path="/续传/x")[0], 400)  # 缺少大小
     eq(a("POST", url, path="/../x", size=1)[0], 400)
     eq(Client()("POST", url, **q)[0], 401)
     eq(a("DELETE", url, **q | {"path": "/续传/超.bin", "size": 4})[0], 200)
@@ -139,6 +162,9 @@ try:
     eq(a("PUT", "/api/upload", b"y", path="/新/子/大.bin", conflict="overwrite")[0], 200)
     eq(open(f"{ROOT}/新/子/大.bin").read(), "y")
     eq(a("PUT", "/api/upload", b"", path="/新/空")[0], 200)
+    raw_put()
+    eq(a("POST", "/api/transfer", {"paths": ["/新/空"], "move": True})[0], 400)  # 没说移到哪
+    time.sleep(1.1)  # 服务器启动的同一秒内写入的部分，会被当成重启前留下的
     resumable()
     s = socket.create_connection(("127.0.0.1", PORT))
     s.sendall((f"PUT /api/upload?path=/cut HTTP/1.1\r\nHost: x\r\nX-Requested-With: t\r\nCookie: fbrs={a.cookies['fbrs']}\r\n"
@@ -154,38 +180,38 @@ try:
     eq(a("POST", "/api/shares", {"path": "/"})[0], 400)
     tok = a("POST", "/api/shares", {"path": "/电影", "days": 1})[1]["token"]
     pub = f"/api/public/{tok}"
-    st, v = anon("GET", pub); eq((st, v["name"], v["items"][0]["name"], "free" in v), (200, "电影", "A", False))
-    eq(anon("GET", pub, path="/../新")[0], 400)
+    st, v = anon("GET", pub + "/list"); eq((st, v["name"], v["items"][0]["name"], "disk" in v), (200, "电影", "A", False))
+    eq(anon("GET", pub + "/list", path="/../新")[0], 400)
     assert anon("GET", pub + "/file", path="/A/escape")[0] >= 400
     eq(anon("GET", pub + "/file", path="/A/片 #1?.mkv", raw=True)[1] == whole, True)
     eq(anon("PUT", pub + "/upload", b"x", path="/x")[0], 403)
-    eq(anon("GET", "/api/public/00")[0], 404)
+    eq(anon("GET", "/api/public/00/list")[0], 404)
     one = a("POST", "/api/shares", {"path": "/新/子/大.bin"})[1]["token"]
     eq(anon("GET", f"/api/public/{one}/file", raw=True), (200, b"y"))
     lock = a("POST", "/api/shares", {"path": "/新", "password": "sharepass", "upload": True})[1]["token"]
-    eq(anon("GET", f"/api/public/{lock}")[0], 401); eq(anon("GET", f"/api/public/{lock}/file", path="/空")[0], 401)
+    eq(anon("GET", f"/api/public/{lock}/list")[0], 401); eq(anon("GET", f"/api/public/{lock}/file", path="/空")[0], 401)
     eq(anon("PUT", f"/api/public/{lock}/upload", b"x", path="/x")[0], 401)
     eq(anon("POST", f"/api/public/{lock}/auth", {"password": "bad"})[0], 401)
     eq(anon("POST", f"/api/public/{lock}/auth", {"password": "sharepass"})[0], 200)
-    eq(anon("GET", f"/api/public/{lock}")[0], 200)
+    eq(anon("GET", f"/api/public/{lock}/list")[0], 200)
     eq(anon("PUT", f"/api/public/{lock}/upload", b"new", path="/空", conflict="overwrite")[1]["path"], "/空 (1)")
     eq(os.path.getsize(f"{ROOT}/新/空"), 0)
-    vu, vq = f"/api/public/{lock}/upload/part", dict(path="/访客", size=4)
+    vu, vq = f"/api/public/{lock}/upload", dict(path="/访客", size=4)
     eq(anon("PUT", vu, b"ab", key="1", offset=0, **vq)[1], {"offset": 2})
     eq(anon("POST", vu, key="2", **vq)[1], {"offset": 0})
-    eq(a("PUT", "/api/upload/part", b"zz", path="/新/访客", size=4, offset=0)[1], {"offset": 2})
+    eq(a("PUT", "/api/upload", b"zz", path="/新/访客", size=4, offset=0)[1], {"offset": 2})
     eq(anon("PUT", vu, b"cd", key="1", offset=2, **vq)[1], {"path": "/访客"})
     eq(open(f"{ROOT}/新/访客").read(), "abcd")
-    eq(Client()("POST", vu, **vq)[0], 401); eq(anon("POST", pub + "/upload/part", **vq)[0], 403)
-    a("DELETE", "/api/upload/part", path="/新/访客", size=4)
+    eq(Client()("POST", vu, **vq)[0], 401); eq(anon("POST", pub + "/upload", **vq)[0], 403)
+    a("DELETE", "/api/upload", path="/新/访客", size=4)
 
     # 改名、移动、复制、删除
     eq(a("POST", "/api/mkdir", {"path": "/目标"})[0], 200); eq(a("POST", "/api/mkdir", {"path": "/目标"})[0], 409)
     eq(a("POST", "/api/rename", {"path": "/电影", "name": "../x"})[0], 400)
     eq(a("POST", "/api/rename", {"path": "/电影", "name": "影片"})[0], 200)
-    eq(anon("GET", pub)[1]["name"], "影片")
+    eq(anon("GET", pub + "/list")[1]["name"], "影片")
     eq(a("POST", "/api/transfer", {"paths": ["/影片"], "to": "/目标", "move": True})[1]["error"], None)
-    eq(anon("GET", pub)[0], 200)
+    eq(anon("GET", pub + "/list")[0], 200)
     wait(lambda: a("GET", "/api/search", q="mkv")[1]["items"][0]["dir"] == "/目标/影片/A")
     eq(a("POST", "/api/transfer", {"paths": ["/目标/影片"], "to": "/", "move": False})[1]["error"], None)
     eq(a("POST", "/api/transfer", {"paths": ["/目标/影片"], "to": "/", "move": False})[0], 409)
@@ -193,7 +219,7 @@ try:
     assert a("POST", "/api/delete", {"paths": ["/"]})[1]["error"]
     eq(a("POST", "/api/delete", {"paths": ["/目标"]})[1]["error"], None)
     eq((os.path.exists(f"{ROOT}/目标"), os.path.exists(f"{ROOT}/影片/A")), (False, True))
-    eq(anon("GET", pub)[0], 404)  # 分享随文件删除
+    eq(anon("GET", pub + "/list")[0], 404)  # 分享随文件删除
 
     # 账号
     eq(a("POST", "/api/users", {"name": "bob", "password": "short"})[0], 400)
@@ -251,7 +277,7 @@ try:
     s = m("POST", "/api/2fa/new")[1]["secret"]
     eq(m("POST", "/api/2fa", {"secret": s, "password": "password4", "code": code(s)})[0], 200)
     codes = [Client()("POST", "/api/login", dict(who, code=code(s, 9)))[0] for _ in range(6)]
-    eq(codes, [400] * 5 + [429])
+    eq(codes, [401] * 5 + [429])
     eq(subprocess.run([BIN, "2fa-off", "老板"], env=ENV, capture_output=True).returncode, 0)
     eq(Client()("POST", "/api/login", who)[1]["totp"], False)
 
@@ -269,6 +295,9 @@ try:
     eq(([x["ip"] for x in v["bans"]], v["me"], v["private"], m("GET", "/api/bans")[1]["private"]), (["8.8.8.8"], "9.9.9.9", False, True))
     eq(m("GET", "/api/me", headers={"X-Forwarded-For": "8.8.8.8"})[0], 200)  # 已登录的不受影响
     eq(m("DELETE", "/api/bans", ip="8.8.8.8")[0], 200); eq(guess("8.8.8.8", "老板", "password4"), 200)
+    # 没登录的人只能发很小的请求，名字太长也不会被记下来
+    eq(Client()("POST", "/api/login", {"name": "x" * 5000, "password": "x"})[0], 413)
+    eq(Client()("POST", "/api/login", {"name": "x" * 3000, "password": "x"})[0], 401)
     lock = m("POST", "/api/shares", {"path": "/新", "password": "sharepass"})[1]["token"]
     eq([Client()("POST", f"/api/public/{lock}/auth", {"password": "bad"}, headers={"X-Forwarded-For": "7.7.7.7"})[0] for _ in range(6)], [401] * 5 + [429])
     eq([guess("7.7.7.7", f"w{i // 4}") for i in range(6)], [401] * 5 + [403])

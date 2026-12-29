@@ -93,7 +93,7 @@ impl WriteBehind {
 
 /// Copies all of `src` to `dst`, calling `progress` with each chunk size. `progress` returns false
 /// to cancel.
-pub fn copy(src: File, dst: &mut File, mut progress: impl FnMut(u64) -> bool) -> io::Result<()> {
+pub fn copy(src: File, dst: &mut File, progress: &dyn Fn(u64) -> bool) -> io::Result<()> {
     const CHUNK: usize = 8 << 20;
     let mut behind = WriteBehind::default();
     let mut pos = 0u64;
@@ -146,15 +146,15 @@ mod tests {
         let data: Vec<u8> = (0..20_000_000u32).map(|i| (i % 251) as u8).collect();
         let (a, b) = (dir.path().join("a"), dir.path().join("b"));
         std::fs::write(&a, &data).unwrap();
-        let mut seen = 0;
-        copy(File::open(&a).unwrap(), &mut File::create(&b).unwrap(), |n| {
-            seen += n;
+        let seen = std::cell::Cell::new(0);
+        copy(File::open(&a).unwrap(), &mut File::create(&b).unwrap(), &|n| {
+            seen.set(seen.get() + n);
             true
         })
         .unwrap();
-        assert_eq!(seen, data.len() as u64);
+        assert_eq!(seen.get(), data.len() as u64);
         assert!(std::fs::read(&b).unwrap() == data);
-        assert!(copy(File::open(&a).unwrap(), &mut File::create(&b).unwrap(), |_| false).is_err());
+        assert!(copy(File::open(&a).unwrap(), &mut File::create(&b).unwrap(), &|_| false).is_err());
     }
 
     #[test]

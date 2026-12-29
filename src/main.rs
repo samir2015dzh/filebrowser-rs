@@ -1,14 +1,16 @@
+mod accounts;
 mod api;
 mod auth;
 mod cache;
 mod db;
+mod download;
 mod error;
+mod files;
 mod fsops;
 mod guard;
 mod index;
 mod jobs;
 mod totp;
-mod transfer;
 mod upload;
 mod zip;
 
@@ -90,7 +92,7 @@ fn main() {
 fn passwd(user: &str) -> Fallible<()> {
     let (_, db) = open_db()?;
     let (pass, random) = password("FB_PASSWORD")?;
-    if !db.set_password(user, &auth::hash_blocking(&pass)).map_err(|e| e.1)? {
+    if !db.set_password(user, &auth::hash(&pass).map_err(|e| e.1)?).map_err(|e| e.1)? {
         return Err(format!("没有用户 {user}").into());
     }
     println!("已重置 {user} 的密码{}", if random { format!("：{pass}") } else { String::new() });
@@ -114,8 +116,11 @@ fn unban(ip: &str) -> Fallible<()> {
 }
 
 fn health() -> Fallible<()> {
-    let port = listen()?.port();
-    let mut s = std::net::TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_secs(3))?;
+    let mut addr = listen()?;
+    if addr.ip().is_unspecified() {
+        addr.set_ip([127, 0, 0, 1].into());
+    }
+    let mut s = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
     s.set_read_timeout(Some(Duration::from_secs(3)))?;
     s.write_all(b"GET /health HTTP/1.0\r\n\r\n")?;
     let mut out = String::new();
@@ -144,11 +149,11 @@ fn serve() -> Fallible<()> {
     if db.users().map_err(|e| e.1)?.is_empty() {
         let name = env("FB_ADMIN_USER", "admin");
         let (pass, random) = password("FB_ADMIN_PASSWORD")?;
-        db.add_user(&name, &auth::hash_blocking(&pass), true).map_err(|e| e.1)?;
+        db.add_user(&name, &auth::hash(&pass).map_err(|e| e.1)?, true).map_err(|e| e.1)?;
         eprintln!("已创建管理员 {name}{}", if random { format!("，密码：{pass}（请登录后修改）") } else { String::new() });
     }
     let secret = db.secret().map_err(|e| e.1)?;
-    let every = (minutes > 0).then(|| Duration::from_secs(minutes * 60));
+    let every = (minutes > 0).then(|| Duration::from_secs(minutes.saturating_mul(60)));
     let index = index::Index::start(fs.clone(), &root, data.join("index.bin"), exclude, every);
     let app = Arc::new(api::App {
         fs,
@@ -163,7 +168,9 @@ fn serve() -> Fallible<()> {
 
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
-        .max_blocking_threads(32)
+        // Threads exist only while requests need them. The limit is this high because a hung network
+        // mount holds one for every request that touches it.
+        .max_blocking_threads(256)
         .thread_keep_alive(Duration::from_secs(2))
         .enable_all()
         .build()?

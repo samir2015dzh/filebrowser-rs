@@ -1,126 +1,108 @@
-//! Copy, move and delete run as background jobs, one at a time per slot, so closing the browser
-//! does not interrupt them.
+//! Copy, move and delete run as background jobs, two at a time, so closing the browser does not
+//! interrupt them.
 
 use crate::error::io_message;
-use crate::fsops::Progress;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{Notify, Semaphore};
 
 const KEEP: usize = 20;
 
+#[derive(Serialize, Clone, Default)]
 pub struct Job {
-    pub label: String,
-    total: AtomicU64,
-    done: AtomicU64,
-    cancel: AtomicBool,
-    /// `None` while queued or running.
-    end: Mutex<Option<Result<(), String>>>,
-    finished: Notify,
-}
-
-#[derive(Serialize)]
-pub struct View {
     pub id: u64,
     pub label: String,
     pub total: u64,
     pub done: u64,
     pub finished: bool,
     pub error: Option<String>,
+    #[serde(skip)]
+    cancelled: bool,
 }
 
-impl Progress for Job {
-    fn bytes(&self, n: u64) -> bool {
-        self.done.fetch_add(n, Relaxed);
-        !self.cancel.load(Relaxed)
-    }
-}
-
-impl Job {
-    pub fn set_total(&self, n: u64) {
-        self.total.store(n, Relaxed);
-    }
-
-    fn view(&self, id: u64) -> View {
-        let end = self.end.lock().unwrap().clone();
-        View {
-            id,
-            label: self.label.clone(),
-            total: self.total.load(Relaxed),
-            done: self.done.load(Relaxed),
-            finished: end.is_some(),
-            error: end.and_then(|e| e.err()),
-        }
-    }
-}
+type Shared = Arc<Mutex<Job>>;
+type Work = Box<dyn FnOnce() + Send>;
 
 pub struct Jobs {
-    all: Mutex<(u64, BTreeMap<u64, Arc<Job>>)>,
-    slots: Arc<Semaphore>,
+    all: Mutex<BTreeMap<u64, Shared>>,
+    queue: Sender<Work>,
+}
+
+/// What a running job uses to report progress and to learn that it was cancelled.
+pub struct Handle(Shared);
+
+impl Handle {
+    pub fn set_total(&self, n: u64) {
+        self.0.lock().unwrap().total = n;
+    }
+
+    /// False means stop.
+    pub fn advance(&self, n: u64) -> bool {
+        let mut j = self.0.lock().unwrap();
+        j.done += n;
+        !j.cancelled
+    }
 }
 
 impl Jobs {
     pub fn new() -> Self {
-        Self { all: Mutex::new((0, BTreeMap::new())), slots: Arc::new(Semaphore::new(2)) }
+        let (queue, rx) = channel::<Work>();
+        let rx = Arc::new(Mutex::new(rx));
+        for _ in 0..2 {
+            let rx = rx.clone();
+            std::thread::spawn(move || {
+                loop {
+                    let next = rx.lock().unwrap().recv();
+                    let Ok(work) = next else { return };
+                    work();
+                }
+            });
+        }
+        Self { all: Default::default(), queue }
     }
 
-    pub fn list(&self) -> Vec<View> {
-        self.all.lock().unwrap().1.iter().map(|(id, j)| j.view(*id)).collect()
+    pub fn list(&self) -> Vec<Job> {
+        self.all.lock().unwrap().values().map(|j| j.lock().unwrap().clone()).collect()
     }
 
     pub fn cancel(&self, id: u64) {
-        if let Some(j) = self.all.lock().unwrap().1.get(&id) {
-            j.cancel.store(true, Relaxed);
+        if let Some(j) = self.all.lock().unwrap().get(&id) {
+            j.lock().unwrap().cancelled = true;
         }
     }
 
-    /// Starts `work` and waits briefly, so quick operations are reported as finished right away.
-    pub async fn run(&self, label: String, work: impl FnOnce(&Job) -> io::Result<()> + Send + 'static) -> View {
-        let job = Arc::new(Job {
-            label,
-            total: AtomicU64::new(0),
-            done: AtomicU64::new(0),
-            cancel: AtomicBool::new(false),
-            end: Mutex::new(None),
-            finished: Notify::new(),
-        });
-        let id = {
-            let mut g = self.all.lock().unwrap();
-            g.0 += 1;
-            let id = g.0;
-            g.1.insert(id, job.clone());
-            while g.1.len() > KEEP {
-                let Some(old) = g.1.iter().find(|(_, j)| j.end.lock().unwrap().is_some()).map(|(i, _)| *i) else { break };
-                g.1.remove(&old);
-            }
-            id
-        };
-        let (slots, j) = (self.slots.clone(), job.clone());
-        tokio::spawn(async move {
-            let _permit = slots.acquire_owned().await;
-            let k = j.clone();
-            let r = tokio::task::spawn_blocking(move || {
-                if !k.bytes(0) {
-                    return Err(io::ErrorKind::Interrupted.into());
-                }
-                work(&k)
-            })
-            .await;
-            let end = match r {
-                Ok(r) => r.map_err(|e| io_message(&e).1),
-                Err(e) => {
-                    eprintln!("job panicked: {e}");
-                    Err("内部错误，详见日志".into())
-                }
+    /// Queues `work` and waits briefly, so quick operations are reported as finished right away.
+    pub fn run(&self, label: String, work: impl FnOnce(&Handle) -> io::Result<()> + Send + 'static) -> Job {
+        // Counting on from the time makes ids unique across restarts, so that a page still watching
+        // an old job does not take a new one for it.
+        let mut all = self.all.lock().unwrap();
+        let id = all.last_key_value().map_or(0, |l| *l.0 + 1).max(crate::auth::now() as u64 * 1000);
+        let job = Shared::new(Mutex::new(Job { id, label, ..Default::default() }));
+        while all.len() >= KEEP
+            && let Some(old) = all.iter().find(|(_, j)| j.lock().unwrap().finished).map(|(i, _)| *i)
+        {
+            all.remove(&old);
+        }
+        all.insert(id, job.clone());
+        drop(all);
+        let (tx, finished) = channel::<()>();
+        let handle = Handle(job.clone());
+        let _ = self.queue.send(Box::new(move || {
+            let _tx = tx;
+            let result =
+                catch_unwind(AssertUnwindSafe(|| if handle.advance(0) { work(&handle) } else { Err(io::ErrorKind::Interrupted.into()) }));
+            let mut j = handle.0.lock().unwrap_or_else(|e| e.into_inner());
+            j.error = match result {
+                Ok(r) => r.err().map(|e| io_message(&e).1),
+                Err(_) => Some("内部错误，详见日志".into()),
             };
-            *j.end.lock().unwrap() = Some(end);
-            j.finished.notify_one();
-        });
-        let _ = tokio::time::timeout(Duration::from_millis(800), job.finished.notified()).await;
-        job.view(id)
+            j.finished = true;
+        }));
+        let _ = finished.recv_timeout(Duration::from_millis(800));
+        job.lock().unwrap().clone()
     }
 }

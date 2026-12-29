@@ -1,6 +1,6 @@
 [package]
 name = "filebrowser-rs"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "MIT"
 
@@ -17,6 +17,7 @@ libc = "0.2.192"
 mime_guess = "2.0.5"
 percent-encoding = "2.3.2"
 postcard = { version = "1.2.0", features = ["use-std"] }
+regex = { version = "1.13.2", default-features = false, features = ["std", "perf", "unicode-case"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 rustix = { version = "1.1.7", features = ["fs", "process", "rand"] }
 qrcodegen = "1.8.0"

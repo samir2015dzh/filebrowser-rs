@@ -5,12 +5,13 @@
 use crate::cache;
 use crate::error::{Result, bad};
 use cap_std::fs::{Dir, DirBuilder, Metadata, MetadataExt, OpenOptions, OpenOptionsExt, PermissionsExt};
-use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, RenameFlags, StatxAttributes, StatxFlags};
 use serde::Serialize;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
 use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
@@ -26,7 +27,7 @@ pub struct Fs {
     root: Arc<Dir>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Default)]
 pub struct Entry {
     pub name: String,
     pub dir: bool,
@@ -37,11 +38,9 @@ pub struct Entry {
     pub bad: bool,
 }
 
-/// Progress and cancellation of a long operation.
-pub trait Progress {
-    /// Reports copied bytes. False means stop.
-    fn bytes(&self, n: u64) -> bool;
-}
+/// Called with the number of bytes copied since the last call. False means stop.
+pub type Tick<'a> = &'a dyn Fn(u64) -> bool;
+const NO_CANCEL: Tick = &|_| true;
 
 /// Turns an API path into one relative to the root. The root itself is ".".
 pub fn rel(path: &str) -> Result<PathBuf> {
@@ -88,6 +87,25 @@ pub fn part_name() -> OsString {
 /// `Dir` holds an O_PATH descriptor, which cannot be read or changed. This opens a real one.
 pub fn readable(dir: &Dir) -> io::Result<OwnedFd> {
     Ok(rustix::fs::openat(dir, ".", OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?)
+}
+
+/// Modification time in nanoseconds.
+pub fn mtime(s: &rustix::fs::Stat) -> i64 {
+    s.st_mtime * 1_000_000_000 + s.st_mtime_nsec as i64
+}
+
+/// Everything in a directory except partial files. Read in one go: changing a directory while
+/// iterating over it may skip entries.
+pub fn names(dir: &Dir) -> io::Result<Vec<OsString>> {
+    let mut out = Vec::new();
+    for e in rustix::fs::Dir::new(readable(dir)?)? {
+        let e = e?;
+        let n = e.file_name().to_bytes();
+        if n != b"." && n != b".." && !n.starts_with(PART_PREFIX.as_bytes()) {
+            out.push(OsStr::from_bytes(n).to_owned());
+        }
+    }
+    Ok(out)
 }
 
 /// Only root may give files away. Without this, everything a container running as root writes would
@@ -142,9 +160,10 @@ fn rename_new(from: &Dir, a: &OsStr, to: &Dir, b: &OsStr) -> io::Result<()> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, serde::Deserialize)]
+#[derive(Clone, Copy, PartialEq, Default, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Conflict {
+    #[default]
     Fail,
     Rename,
     Overwrite,
@@ -237,28 +256,33 @@ impl Fs {
     pub fn list(&self, p: &Path) -> io::Result<Vec<Entry>> {
         let dir = self.dir(p)?;
         let mut out = Vec::new();
-        for e in dir.entries()? {
-            let raw = e?.file_name();
-            let name = raw.to_string_lossy().into_owned();
-            if name.starts_with(PART_PREFIX) {
-                continue;
+        for raw in names(&dir)? {
+            // An entry can vanish between readdir and stat. A plain name cannot lead out of `dir`, so
+            // this does without the sandbox, which needs three system calls per file.
+            let Ok(own) = rustix::fs::statat(&dir, &raw, AtFlags::SYMLINK_NOFOLLOW) else { continue };
+            let mut e =
+                Entry { name: raw.to_string_lossy().into_owned(), size: own.st_size as u64, mtime: own.st_mtime, ..Default::default() };
+            let mut kind = FileType::from_raw_mode(own.st_mode);
+            if kind == FileType::Symlink {
+                e.link = true;
+                if let Ok(m) = dir.metadata(&raw) {
+                    (e.size, e.mtime, kind) = (m.len(), m.mtime(), FileType::from_raw_mode(m.mode() as _));
+                }
             }
-            // An entry can vanish between readdir and stat.
-            let Ok(own) = dir.symlink_metadata(&raw) else { continue };
-            let link = own.is_symlink();
-            let target = if link { dir.metadata(&raw).ok() } else { None };
-            let broken = link && target.is_none();
-            let m = target.unwrap_or(own);
-            out.push(Entry {
-                bad: broken || raw.to_str().is_none() || !(m.is_dir() || m.is_file()),
-                name,
-                dir: m.is_dir(),
-                link,
-                size: if m.is_file() { m.len() } else { 0 },
-                mtime: m.mtime(),
-            });
+            e.dir = kind == FileType::Directory;
+            e.bad = raw.to_str().is_none() || !(e.dir || kind == FileType::RegularFile);
+            if kind != FileType::RegularFile {
+                e.size = 0;
+            }
+            out.push(e);
         }
         Ok(out)
+    }
+
+    /// When a directory last changed. Only for comparing: unlike everything else here, this would
+    /// follow a link out of the root in the middle of `p`.
+    pub fn mtime(&self, p: &Path) -> io::Result<i64> {
+        Ok(mtime(&rustix::fs::statat(&*self.root, p, AtFlags::SYMLINK_NOFOLLOW)?))
     }
 
     /// Opens a regular file for reading.
@@ -268,9 +292,18 @@ impl Fs {
 
     pub fn mkdir(&self, p: &Path) -> io::Result<()> {
         let (dir, name) = self.parent(p)?;
-        dir.create_dir(&name)?;
-        adopt(&dir, &name);
-        Ok(())
+        let m = dir.dir_metadata()?;
+        if !*CHOWN || (m.uid(), m.gid()) == (0, 0) {
+            return dir.create_dir(&name);
+        }
+        if dir.symlink_metadata(&name).is_ok() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        // Appears only once it has its owner, which another upload into it may be about to copy.
+        let tmp = part_name();
+        dir.create_dir(&tmp)?;
+        adopt(&dir, &tmp);
+        rename_new(&dir, &tmp, &dir, &name).inspect_err(|_| drop(dir.remove_dir(&tmp)))
     }
 
     pub fn mkdir_all(&self, p: &Path) -> io::Result<()> {
@@ -291,10 +324,10 @@ impl Fs {
         rename_new(&dir, &old, &dir, OsStr::new(name))
     }
 
-    pub fn delete(&self, p: &Path, job: &dyn Progress) -> io::Result<()> {
+    pub fn delete(&self, p: &Path, tick: Tick) -> io::Result<()> {
         let (dir, name) = self.parent(p)?;
         not_a_mount(&dir, &name)?;
-        remove_tree(&dir, &name, job)
+        remove_tree(&dir, &name, tick)
     }
 
     /// Bytes in a tree, for progress. Unreadable parts count as zero.
@@ -304,7 +337,7 @@ impl Fs {
 
     /// Copies or moves `src` into the directory `dst`. Returns the new path. Data is written under a
     /// temporary name first, so an interrupted copy never looks complete.
-    pub fn transfer(&self, src: &Path, dst: &Path, mv: bool, conflict: Conflict, job: &dyn Progress) -> io::Result<PathBuf> {
+    pub fn transfer(&self, src: &Path, dst: &Path, mv: bool, conflict: Conflict, tick: Tick) -> io::Result<PathBuf> {
         let (from, name) = self.parent(src)?;
         let to = self.dir(dst)?;
         let meta = from.symlink_metadata(&name)?;
@@ -333,16 +366,18 @@ impl Fs {
         }
         let tmp = part_name();
         let sync = || if meta.is_dir() || meta.len() < cache::SMALL { Ok(rustix::fs::syncfs(readable(&to)?)?) } else { Ok(()) };
-        let done = copy_tree(&from, &name, &to, &tmp, job).and_then(|_| sync()).and_then(|_| place(&to, &tmp, &to, &name, conflict));
+        let done = copy_tree(&from, &name, &to, &tmp, tick).and_then(|_| sync()).and_then(|_| place(&to, &tmp, &to, &name, conflict));
         let placed = match done {
             Ok(n) => n,
             Err(e) => {
-                let _ = remove_tree(&to, &tmp, &NoCancel);
+                let _ = remove_tree(&to, &tmp, NO_CANCEL);
                 return Err(e);
             }
         };
         if mv {
-            remove_tree(&from, &name, &NoCancel)
+            // Until the new name is on disk, the source may be the only copy that survives a crash.
+            sync_dir(&to)?;
+            remove_tree(&from, &name, NO_CANCEL)
                 .map_err(|e| other(&format!("已复制到目标，但删除源文件失败：{}", crate::error::io_message(&e).1)))?;
         }
         Ok(join(dst, &placed))
@@ -378,20 +413,29 @@ pub fn join(dir: &Path, name: &OsStr) -> PathBuf {
     if is_root(dir) { PathBuf::from(name) } else { dir.join(name) }
 }
 
-struct NoCancel;
-impl Progress for NoCancel {
-    fn bytes(&self, _: u64) -> bool {
-        true
+/// Whether something is mounted on `name`. The device number alone would miss bind mounts of the same
+/// disk, which are common in containers; the attribute needs Linux 5.8.
+fn is_mount(dir: &Dir, name: &OsStr) -> io::Result<bool> {
+    let flag = StatxAttributes::MOUNT_ROOT;
+    let here = rustix::fs::statx(dir, name, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::BASIC_STATS);
+    if here.is_ok_and(|s| s.stx_attributes_mask.contains(flag) && s.stx_attributes.contains(flag)) {
+        return Ok(true);
     }
+    let m = dir.symlink_metadata(name)?;
+    Ok(m.is_dir() && m.dev() != dir.dir_metadata()?.dev())
 }
 
 /// Deleting or renaming a mount point would empty a whole disk before failing.
 fn not_a_mount(dir: &Dir, name: &OsStr) -> io::Result<()> {
-    let m = dir.symlink_metadata(name)?;
-    if m.is_dir() && m.dev() != dir.dir_metadata()?.dev() {
-        return Err(other("这是一个挂载点，不能删除、改名或移动"));
+    if is_mount(dir, name)? { Err(other("这是一个挂载点，不能删除、改名或移动")) } else { Ok(()) }
+}
+
+/// Makes a rename in `dir` survive a power failure, where the file system supports it.
+fn sync_dir(dir: &Dir) -> io::Result<()> {
+    match rustix::fs::fsync(readable(dir)?) {
+        Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP) => Ok(()),
+        r => Ok(r?),
     }
-    Ok(())
 }
 
 pub fn read_in(dir: &Dir, name: &OsStr) -> io::Result<(File, Metadata)> {
@@ -416,7 +460,7 @@ pub fn create_in(dir: &Dir, name: &OsStr) -> io::Result<File> {
 pub fn remove_orphan(dir: &Dir, name: &OsStr, started: i64) -> bool {
     let upload = name.to_string_lossy().starts_with(UPLOAD_PREFIX);
     let before = if upload { crate::auth::now() - KEEP_UPLOADS } else { started };
-    dir.symlink_metadata(name).is_ok_and(|m| m.ctime() < before) && remove_tree(dir, name, &NoCancel).is_ok()
+    dir.symlink_metadata(name).is_ok_and(|m| m.ctime() < before) && remove_tree(dir, name, NO_CANCEL).is_ok()
 }
 
 fn tree_size(dir: &Dir, name: &OsStr) -> u64 {
@@ -428,30 +472,27 @@ fn tree_size(dir: &Dir, name: &OsStr) -> u64 {
         return 0;
     }
     let Ok(d) = dir.open_dir(name) else { return 0 };
-    let Ok(it) = d.entries() else { return 0 };
-    it.flatten().map(|e| tree_size(&d, &e.file_name())).sum()
+    names(&d).unwrap_or_default().iter().map(|n| tree_size(&d, n)).sum()
 }
 
-fn remove_tree(dir: &Dir, name: &OsStr, job: &dyn Progress) -> io::Result<()> {
-    if !job.bytes(0) {
+fn remove_tree(dir: &Dir, name: &OsStr, tick: Tick) -> io::Result<()> {
+    if !tick(0) {
         return Err(io::ErrorKind::Interrupted.into());
     }
     if !dir.symlink_metadata(name)?.is_dir() {
         return dir.remove_file(name);
     }
-    let d = dir.open_dir(name)?;
-    if d.dir_metadata()?.dev() != dir.dir_metadata()?.dev() {
+    if is_mount(dir, name)? {
         return Err(other("目录里有挂载点，已停止删除"));
     }
-    // Collected first: removing while iterating may skip entries.
+    let d = dir.open_dir(name)?;
+    // Partial files go too.
     let names = d.entries()?.map(|e| e.map(|e| e.file_name())).collect::<io::Result<Vec<_>>>()?;
-    for n in names {
-        remove_tree(&d, &n, job)?;
-    }
+    names.iter().try_for_each(|n| remove_tree(&d, n, tick))?;
     dir.remove_dir(name)
 }
 
-fn copy_tree(from: &Dir, name: &OsStr, to: &Dir, new: &OsStr, job: &dyn Progress) -> io::Result<()> {
+fn copy_tree(from: &Dir, name: &OsStr, to: &Dir, new: &OsStr, tick: Tick) -> io::Result<()> {
     let m = from.symlink_metadata(name)?;
     let times = rustix::fs::Timestamps {
         last_access: rustix::fs::Timespec { tv_sec: m.atime(), tv_nsec: m.atime_nsec() as _ },
@@ -467,12 +508,7 @@ fn copy_tree(from: &Dir, name: &OsStr, to: &Dir, new: &OsStr, job: &dyn Progress
         let src = from.open_dir(name)?;
         to.create_dir_with(new, &DirBuilder::new())?;
         let dst = to.open_dir(new)?;
-        for e in src.entries()? {
-            let n = e?.file_name();
-            if !n.to_string_lossy().starts_with(PART_PREFIX) {
-                copy_tree(&src, &n, &dst, &n, job)?;
-            }
-        }
+        names(&src)?.iter().try_for_each(|n| copy_tree(&src, n, &dst, n, tick))?;
         // Not every file system stores owners, modes and times (exFAT, SMB); the data is what matters.
         set_owner(to, new, &m);
         let dst = readable(&dst)?;
@@ -481,7 +517,7 @@ fn copy_tree(from: &Dir, name: &OsStr, to: &Dir, new: &OsStr, job: &dyn Progress
     } else if m.is_file() {
         let (src, _) = read_in(from, name)?;
         let mut dst = create_in(to, new)?;
-        cache::copy(src, &mut dst, |n| job.bytes(n))?;
+        cache::copy(src, &mut dst, tick)?;
         set_owner(to, new, &m);
         let _ = rustix::fs::fchmod(&dst, mode);
         let _ = rustix::fs::futimens(&dst, &times);
@@ -533,29 +569,29 @@ mod tests {
     fn copy_move_and_conflicts() {
         let (t, f) = setup();
         let r = t.path().join("root");
-        assert_eq!(f.transfer(&p("/a"), &p("/dst"), false, Conflict::Fail, &NoCancel).unwrap(), p("/dst/a"));
+        assert_eq!(f.transfer(&p("/a"), &p("/dst"), false, Conflict::Fail, NO_CANCEL).unwrap(), p("/dst/a"));
         assert_eq!(fs::read(r.join("dst/a/b/f.txt")).unwrap(), b"hello");
         for f in ["a", "a/b", "a/b/f.txt"] {
             let (x, y) = (fs::metadata(r.join(f)).unwrap(), fs::metadata(r.join("dst").join(f)).unwrap());
             assert_eq!((x.modified().unwrap(), x.permissions()), (y.modified().unwrap(), y.permissions()), "{f}");
         }
-        let e = f.transfer(&p("/a"), &p("/dst"), false, Conflict::Fail, &NoCancel).unwrap_err();
+        let e = f.transfer(&p("/a"), &p("/dst"), false, Conflict::Fail, NO_CANCEL).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
-        assert_eq!(f.transfer(&p("/a"), &p("/dst"), true, Conflict::Rename, &NoCancel).unwrap(), p("/dst/a (1)"));
+        assert_eq!(f.transfer(&p("/a"), &p("/dst"), true, Conflict::Rename, NO_CANCEL).unwrap(), p("/dst/a (1)"));
         assert!(!r.join("a").exists());
         fs::write(r.join("f.txt"), "new").unwrap();
-        f.transfer(&p("/f.txt"), &p("/dst/a/b"), true, Conflict::Overwrite, &NoCancel).unwrap();
+        f.transfer(&p("/f.txt"), &p("/dst/a/b"), true, Conflict::Overwrite, NO_CANCEL).unwrap();
         assert_eq!(fs::read(r.join("dst/a/b/f.txt")).unwrap(), b"new");
         // Same directory: duplicate is fine, overwriting itself is not.
-        assert_eq!(f.transfer(&p("/dst/a/b/f.txt"), &p("/dst/a/b"), false, Conflict::Rename, &NoCancel).unwrap(), p("/dst/a/b/f (1).txt"));
-        assert!(f.transfer(&p("/dst/a/b/f.txt"), &p("/dst/a/b"), false, Conflict::Overwrite, &NoCancel).is_err());
+        assert_eq!(f.transfer(&p("/dst/a/b/f.txt"), &p("/dst/a/b"), false, Conflict::Rename, NO_CANCEL).unwrap(), p("/dst/a/b/f (1).txt"));
+        assert!(f.transfer(&p("/dst/a/b/f.txt"), &p("/dst/a/b"), false, Conflict::Overwrite, NO_CANCEL).is_err());
     }
 
     #[test]
     fn no_copy_into_itself_even_through_a_link() {
         let (t, f) = setup();
-        assert!(f.transfer(&p("/a"), &p("/a/b"), false, Conflict::Fail, &NoCancel).is_err());
-        assert!(f.transfer(&p("/a"), &p("/dst/loop/b"), false, Conflict::Fail, &NoCancel).is_err());
+        assert!(f.transfer(&p("/a"), &p("/a/b"), false, Conflict::Fail, NO_CANCEL).is_err());
+        assert!(f.transfer(&p("/a"), &p("/dst/loop/b"), false, Conflict::Fail, NO_CANCEL).is_err());
         assert_eq!(fs::read_dir(t.path().join("root/a/b")).unwrap().count(), 1);
     }
 
@@ -575,23 +611,21 @@ mod tests {
         f.mkdir_all(Path::new("mine/x/y")).unwrap();
         f.mkdir_all(Path::new("mine/x")).unwrap();
         assert_eq!((own("mine/x"), own("mine/x/y")), ((1234, 1235), (1234, 1235)));
+        let deep = |i| format!("mine/n{i}/a/b");
+        std::thread::scope(|s| (0..4).for_each(|_| drop(s.spawn(|| (0..100).for_each(|i| f.mkdir_all(Path::new(&deep(i))).unwrap())))));
+        assert!((0..100).all(|i| Path::new(&deep(i)).ancestors().take(4).all(|p| own(p.to_str().unwrap()) == (1234, 1235))));
+        assert_eq!(fs::read_dir(r.join("mine")).unwrap().count(), 101, "nothing left over");
         fs::write(r.join("mine/x/f"), "1").unwrap();
         std::os::unix::fs::chown(r.join("mine/x/f"), Some(77), Some(78)).unwrap();
         fs::create_dir(r.join("copy")).unwrap();
-        f.transfer(Path::new("mine/x"), Path::new("copy"), false, Conflict::Fail, &NoCancel).unwrap();
+        f.transfer(Path::new("mine/x"), Path::new("copy"), false, Conflict::Fail, NO_CANCEL).unwrap();
         assert_eq!((own("copy"), own("copy/x"), own("copy/x/f")), ((0, 0), (1234, 1235), (77, 78)));
     }
 
     #[test]
     fn failed_copy_leaves_nothing() {
-        struct Stop;
-        impl Progress for Stop {
-            fn bytes(&self, n: u64) -> bool {
-                n == 0
-            }
-        }
         let (t, f) = setup();
-        assert!(f.transfer(&p("/a"), &p("/dst"), false, Conflict::Fail, &Stop).is_err());
+        assert!(f.transfer(&p("/a"), &p("/dst"), false, Conflict::Fail, &|n| n == 0).is_err());
         assert_eq!(fs::read_dir(t.path().join("root/dst")).unwrap().count(), 1);
         assert!(t.path().join("root/a/b/f.txt").exists());
     }
@@ -599,11 +633,11 @@ mod tests {
     #[test]
     fn delete_does_not_follow_links_or_touch_root() {
         let (t, f) = setup();
-        f.delete(&p("/dst"), &NoCancel).unwrap();
+        f.delete(&p("/dst"), NO_CANCEL).unwrap();
         assert!(t.path().join("root/a/b/f.txt").exists());
-        f.delete(&p("/out"), &NoCancel).unwrap();
+        f.delete(&p("/out"), NO_CANCEL).unwrap();
         assert!(t.path().join("secret").exists());
-        assert!(f.delete(&p("/"), &NoCancel).is_err());
+        assert!(f.delete(&p("/"), NO_CANCEL).is_err());
     }
 
     #[test]
@@ -612,6 +646,13 @@ mod tests {
         assert_eq!(f.rename(&p("/a"), "dst").unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         f.rename(&p("/a"), "c").unwrap();
         assert!(f.metadata(&p("/c/b/f.txt")).is_ok());
+    }
+
+    #[test]
+    fn recognises_mounts() {
+        let root = Fs::open(Path::new("/")).unwrap().dir(Path::new(".")).unwrap();
+        assert!(is_mount(&root, "proc".as_ref()).unwrap());
+        assert!(!is_mount(&root, "usr".as_ref()).unwrap());
     }
 
     #[test]
